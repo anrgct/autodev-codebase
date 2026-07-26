@@ -202,7 +202,7 @@ export const CONFIG_KEY_METADATA: Record<ConfigKey, ConfigKeyMetadata> = {
   escalateFlashModel: { type: 'string', description: 'Flash (cheap) model ID used for first attempt (default: deepseek-v4-flash)' },
   escalateProModel: { type: 'string', description: 'Pro (strong) model ID used after <<<NEEDS_PRO>>> escalation (default: deepseek-v4-pro)' },
   escalatePort: { type: 'integer', minValue: 1, maxValue: 65535, description: 'Local proxy server listening port (default: 8080)' },
-  escalateHost: { type: 'string', description: 'Local proxy server listening host (default: localhost)' },
+  escalateHost: { type: 'string', description: 'Local proxy server listening host (default: 0.0.0.0)' },
   escalateStickyProTtlMs: { type: 'integer', minValue: 0, description: 'Sticky pro TTL in milliseconds (default: 300000 = 5 min). Set 0 to disable.' },
 
   escalateThinkingBudget: { type: 'integer', minValue: 0, description: 'Anthropic thinking budget tokens (default: 8000). Used when client does not provide thinking.' },

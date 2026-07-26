@@ -73,7 +73,7 @@ import { StickyStore } from './sticky'
 /**
  * Default upstream request timeout (5 minutes).
  */
-const UPSTREAM_TIMEOUT_MS = 300_000
+const UPSTREAM_TIMEOUT_MS = 600_000
 
 /**
  * Hard ceiling on how much text we accumulate in the streaming peek loop
@@ -1663,10 +1663,13 @@ export class EscalateDispatcher {
         const proParsed = parseNonStreamResponse(proText)
         const proThinking = proParsed ? extractThinkingFromBlocks(proParsed.content) : ''
         const proContentRaw = proParsed ? extractTextFromBlocks(proParsed.content) : ''
-        const proFullContent = proThinking ? `${proThinking}\n\n${proContentRaw}` : proContentRaw
-        this.logger.info?.(`[escalate] forced advisor pro response (${proFullContent.length} chars): ${proFullContent.slice(0, 200)}${proFullContent.length > 200 ? '...' : ''}`)
+        // tool_result carries only pro's text conclusion, never its reasoning_content.
+        // Pro's thinking chain would pollute flash's own reasoning and confuse its
+        // role identity. (Stream path surfaces pro's thinking to the client think panel;
+        // non-stream drops it.)
+        this.logger.info?.(`[escalate] forced advisor pro response (content ${proContentRaw.length}, thinking ${proThinking.length} chars): ${proContentRaw.slice(0, 200)}${proContentRaw.length > 200 ? '...' : ''}`)
 
-        const toolResult = buildToolResultMessage(forcedCall.id, proFullContent)
+        const toolResult = buildToolResultMessage(forcedCall.id, proContentRaw)
         const assistantToolUse = buildAssistantToolUseMessage(forcedCall.id, forcedCall.name, JSON.stringify(forcedCall.input))
         // DeepSeek (and other reasoning models) reject an assistant message in
         // thinking mode that lacks a thinking block ("reasoning_content must be
@@ -1759,12 +1762,10 @@ export class EscalateDispatcher {
           const proParsed = parseNonStreamResponse(proText)
           const proThinking = proParsed ? extractThinkingFromBlocks(proParsed.content) : ''
           const proContentRaw = proParsed ? extractTextFromBlocks(proParsed.content) : ''
-          const proFullContent = proThinking ? `${proThinking}
+          // tool_result: pro text only, never pro's reasoning_content (see forced advisor above).
+          this.logger.info?.(`[escalate] forced advisor task-done pro response (content ${proContentRaw.length}, thinking ${proThinking.length} chars): ${proContentRaw.slice(0, 200)}${proContentRaw.length > 200 ? '...' : ''}`)
 
-${proContentRaw}` : proContentRaw
-          this.logger.info?.(`[escalate] forced advisor task-done pro response (${proFullContent.length} chars): ${proFullContent.slice(0, 200)}${proFullContent.length > 200 ? '...' : ''}`)
-
-          const toolResult = buildToolResultMessage(forcedCall.id, proFullContent)
+          const toolResult = buildToolResultMessage(forcedCall.id, proContentRaw)
           const assistantToolUse = buildAssistantToolUseMessage(forcedCall.id, forcedCall.name, JSON.stringify(forcedCall.input))
           const forcedThinking = ''
           const toolUseMsg: AnthropicMessage = {
@@ -1835,14 +1836,12 @@ ${proContentRaw}` : proContentRaw
 
       const proText = await proResp.text()
       const proParsed = parseNonStreamResponse(proText)
-      const proThinking = proParsed ? extractTextFromBlocks(proParsed.content.filter((b) => b.type === 'thinking')) : ''
+      const proThinking = proParsed ? extractThinkingFromBlocks(proParsed.content) : ''
       const proContentRaw = proParsed ? extractTextFromBlocks(proParsed.content) : ''
-      const proFullContent = proThinking
-        ? `${proThinking}\n\n${proContentRaw}`
-        : proContentRaw
-      this.logger.info?.(`[escalate] pro response (${proFullContent.length} chars): ${proFullContent.slice(0, 200)}${proFullContent.length > 200 ? '...' : ''}`)
+      // tool_result: pro text only, never pro's reasoning_content (see forced advisor above).
+      this.logger.info?.(`[escalate] pro response (content ${proContentRaw.length}, thinking ${proThinking.length} chars): ${proContentRaw.slice(0, 200)}${proContentRaw.length > 200 ? '...' : ''}`)
 
-      const toolResult: AnthropicMessage = buildToolResultMessage(advisorCall.id, proFullContent)
+      const toolResult: AnthropicMessage = buildToolResultMessage(advisorCall.id, proContentRaw)
 
       // Build assistant tool_use message for the advisor call.
       const assistantToolUse = buildAssistantToolUseMessage(
@@ -1944,8 +1943,11 @@ ${proContentRaw}` : proContentRaw
               currentReader = proReader
               const proResult = await dispatcher.streamProAsReasoning(proReader, controller, rewriter)
               currentReader = null
-              const proContent = proResult.thinking ? `${proResult.thinking}\n\n${proResult.text}` : proResult.text
-              dispatcher.logger.info?.(`[escalate] forced advisor pro response (${proContent.length} chars): ${proContent.slice(0, 200)}${proContent.length > 200 ? '...' : ''}`)
+              // tool_result carries only pro's text, never its reasoning_content.
+              // Pro's thinking was already streamed into the client think panel above;
+              // forwarding it to flash too would pollute flash's own reasoning.
+              const proContent = proResult.text
+              dispatcher.logger.info?.(`[escalate] forced advisor pro response (content ${proResult.text.length}, thinking ${proResult.thinking.length} chars): ${proResult.text.slice(0, 200)}${proResult.text.length > 200 ? '...' : ''}`)
               controller.enqueue(buildProtoAdvisorEnd(dispatcher.config.proModel, rewriter))
 
               const toolResult = buildToolResultMessage(forcedCall.id, proContent)
@@ -2040,8 +2042,9 @@ ${proContentRaw}` : proContentRaw
                 currentReader = proReader
                 const proResult = await dispatcher.streamProAsReasoning(proReader, controller, rewriter)
                 currentReader = null
-                const proContent = proResult.thinking ? `${proResult.thinking}\n\n${proResult.text}` : proResult.text
-                dispatcher.logger.info?.(`[escalate] forced advisor task-done pro response (${proContent.length} chars): ${proContent.slice(0, 200)}${proContent.length > 200 ? '...' : ''}`)
+                // tool_result: pro text only, never pro's reasoning_content (see forced advisor above).
+                const proContent = proResult.text
+                dispatcher.logger.info?.(`[escalate] forced advisor task-done pro response (content ${proResult.text.length}, thinking ${proResult.thinking.length} chars): ${proResult.text.slice(0, 200)}${proResult.text.length > 200 ? '...' : ''}`)
                 controller.enqueue(buildProtoAdvisorEnd(dispatcher.config.proModel, rewriter))
 
                 const toolResult = buildToolResultMessage(forcedCall.id, proContent)
@@ -2110,8 +2113,9 @@ ${proContentRaw}` : proContentRaw
             currentReader = proReader
             const proResult = await dispatcher.streamProAsReasoning(proReader, controller, rewriter)
             currentReader = null
-            const proContent = proResult.thinking ? `${proResult.thinking}\n\n${proResult.text}` : proResult.text
-            dispatcher.logger.info?.(`[escalate] pro response (${proContent.length} chars): ${proContent.slice(0, 200)}${proContent.length > 200 ? '...' : ''}`)
+            // tool_result: pro text only, never pro's reasoning_content (see forced advisor above).
+            const proContent = proResult.text
+            dispatcher.logger.info?.(`[escalate] pro response (content ${proResult.text.length}, thinking ${proResult.thinking.length} chars): ${proResult.text.slice(0, 200)}${proResult.text.length > 200 ? '...' : ''}`)
             controller.enqueue(buildProtoAdvisorEnd(dispatcher.config.proModel, rewriter))
 
             const toolResult: AnthropicMessage = buildToolResultMessage(advisorCall.id, proContent)

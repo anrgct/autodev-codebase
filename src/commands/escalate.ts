@@ -217,7 +217,7 @@ export function createEscalateCommand(): Command {
   command
     .description('Start a local HTTP proxy that auto-escalates flash → pro (self-report markers or advisor tool)')
     .option('--port <port>', 'Listening port (default: 8080)')
-    .option('--host <host>', 'Listening host (default: localhost)')
+    .option('--host <host>', 'Listening host (default: 0.0.0.0)')
     .option('--api-base <url>', 'Upstream Anthropic-compatible API base URL (default: https://api.deepseek.com/anthropic)')
     .option('--api-key <key>', 'Upstream API key (if not set, forwards client Authorization header)')
     .option('--flash-model <id>', 'Flash (cheap) model ID (default: deepseek-v4-flash)')

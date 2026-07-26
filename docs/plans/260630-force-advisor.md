@@ -323,6 +323,14 @@ flash 据此产生的复述写进它自己的 reasoning_content → 进客户端
 
 **验证（最新）：** escalate 全套 7 文件 / 190 测试全过，零回归。
 
+### 2026-07-05 — 修订: forced tool_result 同步去除 pro thinking
+
+**问题/修复：** forced advisor 的 tool_result（非流式 forced / task-done、流式 forced / task-done）此前把 pro 的 reasoning_content 合并进 tool_result，干扰 flash 推理。统一改为 tool_result 只带 pro 的 text 结论，pro 的 thinking 不再进 flash 看到的任何消息。完整说明见 260624 同日修订。
+
+**改动：** `src/escalate/dispatcher.ts` 4 处 forced tool_result 构造点（与非流式/流式原生 advisor 的 2 处一并修正）。
+
+**验证：** escalate 全套 7 文件 / 190 测试通过，零回归。
+
 ## 总结
 
 **核心成果：**

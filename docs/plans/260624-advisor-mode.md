@@ -433,6 +433,25 @@ SyntaxError: Unexpected non-whitespace character after JSON at position 319
 
 **验证：** type-check escalate 零错误；escalate 全套 7 文件 / 175 测试通过（新增 2），零回归。
 
+### 2026-07-05 — 修订: tool_result 不再携带 pro 的 reasoning_content（避免 flash 思维混乱）
+
+**问题：** pro 作为顾问返回的 `reasoning_content`（thinking）被合并进 tool_result 传给 flash。pro 的思维链（大模型视角的分析过程）灌进 flash 的工具结果，干扰 flash 自己的推理——flash 会在自己的 reasoning 里复述/纠结 pro 的思考过程，导致思维混乱、角色错乱。
+
+**根因：** 6 处 tool_result 构造点（3 非流式 + 3 流式，覆盖 forced 与原生 advisor）都执行了 `proFullContent = proThinking ? ${proThinking}\n\n${proContentRaw} : proContentRaw`，把 pro 的 thinking 与 text 拼接后整体塞进 tool_result。
+
+**修复：** tool_result 只携带 pro 的 **text 结论**，不再合并 thinking。
+- pro 的 text 是它给 flash 的明确指导（prompt 已要求 "give flash concise actionable guidance"），这才是 flash 需要的；pro 的 thinking 是它的内部推理链，flash 不需要。
+- 流式路径下 pro 的 thinking 仍通过 `streamProAsReasoning` 注入客户端 think 面板（用户可见、可折叠），只是不再"额外"转发给 flash。
+- 非流式路径下 pro 的 thinking 无 think 面板可去，丢弃。
+
+**附带修复：** 原生 advisor 非流式路径的 `proThinking` 提取长期是 bug（用 `extractTextFromBlocks(content.filter(thinking))`，thinking block 无 text 字段 → 永远空串）。改为 `extractThinkingFromBlocks`，并在日志中显示 thinking 长度。该 bug 此前掩盖了"thinking 进 tool_result"的现象（原生非流式从未真正传过 thinking），但代码逻辑统一修正。
+
+**改动文件：** `src/escalate/dispatcher.ts`（6 处 tool_result 构造：移除 proThinking/`proResult.thinking` 合并，日志改报 content+thinking 长度）；`src/escalate/__tests__/dispatcher.spec.ts`（forced 非流式断言：tool_result 严格等于 pro text、不含 pro thinking；advisor 流式断言：flash retry 的 tool_result 不含 pro thinking）。
+
+**验证：** type-check 零错误；escalate 全套 7 文件 / 190 测试通过，零回归。
+
+**与既有修订的关系：** 2026-07-01（260630）已把 forced toolUseMsg 的 thinking block 改空，防止 pro thinking 进 flash 的"自我推理槽位"；本次进一步让 pro thinking 也不进 tool_result。两者合一，**pro 的 thinking 完全不进 flash 看到的任何消息**——只进客户端 think 面板（流式）或丢弃（非流式）。
+
 ## 总结
 
 ### 核心设计要点

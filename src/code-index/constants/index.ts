@@ -53,7 +53,7 @@ export const DEFAULT_CONFIG: CodeIndexConfig = {
   escalateFlashModel: 'deepseek-v4-flash',
   escalateProModel: 'deepseek-v4-pro',
   escalatePort: 8080,
-  escalateHost: 'localhost',
+  escalateHost: '0.0.0.0',
   escalateStickyProTtlMs: 300000,
 }
 

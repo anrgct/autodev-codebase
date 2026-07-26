@@ -1203,6 +1203,16 @@ describe('EscalateDispatcher', () => {
       expect(content).toBe('FINAL')
       expect(content).not.toContain('PRO ANSWER')
 
+      // Flash retry's tool_result must contain only pro's text conclusion — never
+      // pro's reasoning_content (which was streamed to the think panel above, not
+      // forwarded to flash where it would pollute flash's own reasoning).
+      const retryBody = JSON.parse(captured[2].init.body!)
+      const retryToolResult = retryBody.messages
+        .flatMap((m: { content?: unknown[] }) => (Array.isArray(m.content) ? m.content : []))
+        .find((b: { type?: string }) => b.type === 'tool_result') as { content: string }
+      expect(retryToolResult.content).toBe('PRO ANSWER')
+      expect(retryToolResult.content).not.toContain('pro thinking')
+
       // pro 子流的 message_stop 绝不能转发给客户端 —— 否则客户端会
       // 误以为整个 SSE 流结束，丢失后续的 advisor end + flash retry 内容。
       // 只有 flash retry 的最终 message_stop 应出现，且必须在最后。
@@ -1609,10 +1619,13 @@ describe('EscalateDispatcher', () => {
       expect(thinkingBlock.thinking).toBe('')
       // pro's reasoning is nowhere in flash's own (fabricated) assistant message
       expect(JSON.stringify(forcedAssistant)).not.toContain('PRO PRIVATE REASONING')
-      // ...but it IS available to flash via the tool_result (proper tool semantics)
+      // Pro's TEXT guidance reaches flash via the tool_result; pro's
+      // reasoning_content must NOT — it would pollute flash's own reasoning
+      // with pro's large-model thought chain.
       const toolResult = flashBody.messages[2].content[0]
       expect(toolResult.type).toBe('tool_result')
-      expect(toolResult.content).toContain('PRO GUIDANCE')
+      expect(toolResult.content).toBe('PRO GUIDANCE')
+      expect(toolResult.content).not.toContain('PRO PRIVATE REASONING')
     })
 
     it('non-stream: forceAdvisor=false does not trigger pre-consultation', async () => {
