@@ -1128,6 +1128,25 @@ describe('EscalateDispatcher', () => {
       return { content, thinking }
     }
 
+    /**
+     * Count `event:` lines that are NOT immediately followed by a `data:`
+     * line. A correctly forwarded SSE stream pairs every `event:` with a
+     * `data:`. This catches the regression where pro's tool_use `event:`
+     * lines leaked to the client while their `data:` lines were swallowed,
+     * leaving bare `event:` lines (seen by the user as events with no data).
+     */
+    function bareEventLineCount(acc: string): number {
+      const lines = acc.split('\n').map(l => l.trim())
+      let count = 0
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith('event:')) {
+          const next = lines[i + 1]
+          if (!next || !next.startsWith('data:')) count++
+        }
+      }
+      return count
+    }
+
     it('passes through when flash stream has no advisor tool call', async () => {
       const stream = mkSseStream([
         'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
@@ -1276,6 +1295,59 @@ describe('EscalateDispatcher', () => {
       // The dummy `finish` tool_use block must NOT leak into the client stream
       expect(acc).not.toContain('finish')
       expect(acc).not.toContain('tool_use')
+      // No bare `event:` lines — every forwarded event must carry its data.
+      // (Regression guard: previously the tool_use event: lines were forwarded
+      // while their data: lines were swallowed, leaving bare event: lines.)
+      expect(bareEventLineCount(acc)).toBe(0)
+    })
+
+    it('stream: pro finish tool_use with multiple deltas never emits bare event: lines', async () => {
+      // Focused regression test for the bare-event-line bug. pro emits a text
+      // block followed by a `finish` tool_use block whose input JSON arrives
+      // across multiple input_json_delta events. All tool_use event:/data:
+      // lines (start + N deltas + stop) must be swallowed together — no
+      // bare `event:` line may reach the client.
+      const flashStream = mkSseStream([
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"advisor","input":{}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":10}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ])
+      const proStream = mkSseStream([
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"PRO"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_f","name":"finish","input":{"done":true}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"done\\":"}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"true}"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ])
+      const flashRetryStream = mkSseStream([
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ANS"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ])
+      queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+      queueResponse(proStream, { headers: { 'content-type': 'text/event-stream' } })
+      queueResponse(flashRetryStream, { headers: { 'content-type': 'text/event-stream' } })
+
+      const d = new EscalateDispatcher({ config: makeAdvisorConfig(), fetchImpl: fetchMock as never })
+      const out = await d.dispatch({ messages: [{ role: 'user', content: 'q' }], stream: true }, true, {})
+
+      const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+      const { content, thinking } = parseSse(acc)
+
+      expect(thinking).toContain('PRO')
+      expect(content).toBe('ANS')
+      expect(acc).not.toContain('finish')
+      expect(acc).not.toContain('tool_use')
+      // The core regression assertion: zero bare event: lines.
+      expect(bareEventLineCount(acc)).toBe(0)
     })
 
     it('pro call has no tools and no tool_choice', async () => {

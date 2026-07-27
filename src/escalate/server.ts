@@ -217,11 +217,21 @@ async function handleChat(
   }
 
   if (result.isStream) {
+    // Explicitly set SSE headers. We cannot rely on upstream passthrough:
+    // h3's sendStream never sets a content-type, and if the upstream response
+    // lacked one the client would see no content-type (or worse, treat the SSE
+    // bytes as JSON and fail with a parse error on the first character).
+    setResponseHeader(event, 'content-type', 'text/event-stream')
+    setResponseHeader(event, 'cache-control', 'no-cache')
+    setResponseHeader(event, 'connection', 'keep-alive')
+    setResponseHeader(event, 'x-accel-buffering', 'no')
     const stream = result.body as ReadableStream<Uint8Array>
     return sendStream(event, stream)
   }
 
-  // Non-stream body — convert to a string for h3 to return.
+  // Non-stream body — convert to a string for h3 to return. Explicitly set
+  // application/json; otherwise h3 defaults string returns to text/html.
+  setResponseHeader(event, 'content-type', 'application/json')
   const buf = result.body as Buffer
   return buf.toString('utf-8')
 }

@@ -450,7 +450,51 @@ SyntaxError: Unexpected non-whitespace character after JSON at position 319
 
 **验证：** type-check 零错误；escalate 全套 7 文件 / 190 测试通过，零回归。
 
-**与既有修订的关系：** 2026-07-01（260630）已把 forced toolUseMsg 的 thinking block 改空，防止 pro thinking 进 flash 的"自我推理槽位"；本次进一步让 pro thinking 也不进 tool_result。两者合一，**pro 的 thinking 完全不进 flash 看到的任何消息**——只进客户端 think 面板（流式）或丢弃（非流式）。
+**与既有修订的关系：** 2026-07-01（260630）已把 forced toolUseMsg 的 thinking block 改空，防止 pro thinking 进 flash 的“自我推理槽位”；本次进一步让 pro thinking 也不进 tool_result。两者合一，**pro 的 thinking 完全不进 flash 看到的任何消息**——只进客户端 think 面板（流式）或丢弃（非流式）。
+
+### 2026-07-27 — 修订: 修复 finish tool_use 透穿产生无 data 的 event 行
+
+**问题：** 发送“你好”等请求时，客户端收到的 SSE 流里出现一组**只有 `event:` 行、没有 `data:` 行**的残缺事件：
+
+```
+event: content_block_start
+
+event: content_block_delta
+
+event: content_block_delta
+...
+event: content_block_stop
+
+```
+
+正是 pro 调用 dummy `finish` tool 时，其 tool_use block 的 `event:` 行被透穿到客户端、而对应的 `data:` 行被吞掉所致。
+
+**根因：** `streamProAsReasoning()` 按行处理 pro 子流。Anthropic SSE 的事件是两行：
+
+```
+event: content_block_start\ndata: {"...content_block.type":"tool_use"...}\n\n
+```
+
+- `event:` 行先到达，此时 `line.anthropicEvent` 为 undefined（event 行不携帱数据），它既不是 message_stop/message_delta/message_start（那几个能凭 eventType 直接吞），也不命中任何 tool_use 判定（需要看 data 行的 `content_block.type`），于是走到末尾的 "Forward all other lines" 分支被 `controller.enqueue(line.bytes)` 转发。
+- 紧接着的 `data:` 行才被 `toolUseIndices` 逻辑设置 `swallowing=true` 吞掉，随后的空行也被吞。
+
+结果：客户端只收到裸的 `event:` 行，没 `data:` 行——即用户看到的「无 data 的 event」。现有 `isOrphanedContentBlockEvent` 只处理「event 行后完全不跟 data 行」的孤儿场景（跨 chunk 分离），而这里 data 行**存在**（只是内容是 tool_use 要被吞），所以未覆盖。
+
+**为何 07-02 的透穿测试未拦截：** 那个测试只断言 `expect(acc).not.toContain('finish')` 与 `not.toContain('tool_use')`——而这两个词只出现在被吞掉的 `data:` 行里，裸 `event:` 行不含它们，断言盲区。
+
+**修复：**
+1. 新增 helper `isToolUseContentBlockEvent(lines, li, toolUseIndices)`（`dispatcher.ts`，紧邻 `isOrphanedContentBlockEvent`）：当遇到 `event: content_block_start/delta/stop` 行时，peek 下一行 `data:` 的 `anthropicEvent`，若是 tool_use block（`content_block_start` 且 `content_block.type==='tool_use'`，或 delta/stop 且 index 在 `toolUseIndices` 中）则提前吞掉该 `event:` 行。data 行仍由原有 `toolUseIndices` 分支吞掉。
+2. `streamProAsReasoning` 循环里，紧跟 `isOrphanedContentBlockEvent` 检查之后调用该 helper。
+
+**测试增强（消除盲区）：**
+- 新增 helper `bareEventLineCount(acc)`（测试文件内）：统计 `event:` 行后面未紧跟 `data:` 行的数量。
+- 增强 `stream: pro finish tool_use block is swallowed` 测试，加 `expect(bareEventLineCount(acc)).toBe(0)`。
+- 新增 `stream: pro finish tool_use with multiple deltas never emits bare event: lines` 回归测试（finish 的 input JSON 跨多个 `input_json_delta` 事件，stress delta-event 吞掉路径）。
+- 反向验证：临时禁用修复后，两个测试分别报 `expected 3/4 to be +0`（start/delta×N/stop 的裸 event 行数），证明断言有效、非假绿。
+
+**改动文件：** `src/escalate/dispatcher.ts`（新增 `isToolUseContentBlockEvent` + `streamProAsReasoning` 调用）；`src/escalate/__tests__/dispatcher.spec.ts`（`bareEventLineCount` helper + 增强 1 测试 + 新增 1 测试）。
+
+**验证：** type-check 零错误；escalate 全套 7 文件 / 191 测试通过，零回归。
 
 ## 总结
 

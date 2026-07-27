@@ -83,6 +83,4 @@ musique-recall-*.json
 /data/*.json
 
 # Symlinked submodules
-llama.cpp
-llm2vec-gen
-node-llama-cpp-therealtimex
+vendor/link/

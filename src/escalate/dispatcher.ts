@@ -556,6 +556,30 @@ function isOrphanedContentBlockEvent(lines: SseLine[], li: number): boolean {
 }
 
 /**
+ * Check if an event: line at index `li` begins a content_block event whose
+ * data: line belongs to a tool_use block (e.g. pro's dummy `finish` tool_call).
+ * The event: line must be swallowed together with its data: line, otherwise
+ * the client receives a bare `event:` line with no following `data:` line
+ * (the data: line is swallowed later by the toolUseIndices branch). We peek
+ * the next line's parsed anthropicEvent to decide at the event: line already.
+ */
+function isToolUseContentBlockEvent(lines: SseLine[], li: number, toolUseIndices: Set<number>): boolean {
+  const line = lines[li]
+  if (!line.isEvent) return false
+  if (line.eventType !== 'content_block_start' &&
+      line.eventType !== 'content_block_delta' &&
+      line.eventType !== 'content_block_stop') return false
+  const nextLine = li + 1 < lines.length ? lines[li + 1] : null
+  if (!nextLine || !nextLine.isData || !nextLine.anthropicEvent) return false
+  const ev = nextLine.anthropicEvent
+  // content_block_start opening a tool_use block
+  if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') return true
+  // delta/stop for a block index already known to be tool_use
+  if ((ev.type === 'content_block_delta' || ev.type === 'content_block_stop') && toolUseIndices.has(ev.index)) return true
+  return false
+}
+
+/**
  * Drain a reader into a WritableStreamDefaultController until the reader is
  * done. Used after a tier switch to forward the final tier's response with
  * no further marker inspection.
@@ -2597,6 +2621,11 @@ export class EscalateDispatcher {
         const line = lines[li]
         // Drop orphaned content_block event: lines (no following data:).
         if (isOrphanedContentBlockEvent(lines, li)) continue
+        // Drop event: lines whose data: belongs to a pro tool_use block (e.g.
+        // the dummy `finish` tool_call). Without this the event: line is
+        // forwarded bare (its data: is swallowed later) and the client sees an
+        // event with no data.
+        if (isToolUseContentBlockEvent(lines, li, toolUseIndices)) continue
         // Pro sub-stream's message_stop / message_delta / message_start must NOT
         // be forwarded to the client — they would terminate the client stream
         // prematurely or confuse it with duplicate message_start events.
