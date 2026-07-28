@@ -47,11 +47,16 @@ export interface EscalateConfig {
    */
   maxTokens: number
   /**
-   * Forced-advisor switch (advisor mode only, default false). When enabled,
-   * the proxy deterministically fakes an advisor tool_call with a preset
-   * question at fixed moments (user turn / tool error / every N tools / task done)
-   * BEFORE the flash loop, so pro is guaranteed to be consulted. See
-   * docs/plans/260630-force-advisor.md.
+   * Forced-escalation switch (default false). Works in BOTH self-report and
+   * advisor modes:
+   *
+   * - **advisor mode**: deterministically fakes an advisor tool_call with a
+   *   preset question at fixed moments so pro is guaranteed to be consulted.
+   *   See docs/plans/260630-force-advisor.md.
+   * - **self-report mode**: deterministically skips flash and dispatches directly
+   *   to pro (pre-request rules), or re-answers on pro after flash finishes
+   *   (task-done rule). Sticky pro is auto-disabled. See
+   *   docs/plans/260728-force-self-report.md.
    *
    * Accepts:
    *  - `true` — enable all rules
@@ -72,11 +77,15 @@ export interface EscalateConfig {
  *                   intercepted the call, queried pro, and returned the result
  *                   to flash as a `tool` message before delivering flash's
  *                   final answer. Path will be e.g. `['flash', 'pro', 'flash']`.
+ *  - `forced`     — a forced-advisor rule (user-turn / tool-error / tool-count /
+ *                   task-done) deterministically escalated: self-report mode
+ *                   skipped flash and went directly to pro; advisor mode faked
+ *                   an advisor call. Path will be e.g. `['pro']`.
  *  - `passthrough` — no escalation was triggered, response was proxied as-is (stream)
  *  - `non-stream`  — non-streaming request, response fully buffered then proxied
  *  - `error`       — upstream returned a non-2xx status
  */
-export type EscalationReason = 'self-report' | 'downgrade' | 'advisor' | 'passthrough' | 'non-stream' | 'error'
+export type EscalationReason = 'self-report' | 'downgrade' | 'advisor' | 'forced' | 'passthrough' | 'non-stream' | 'error'
 
 /**
  * Escalation mode.

@@ -174,7 +174,7 @@ describe('escalate proxy e2e', () => {
     const flashBody = JSON.parse(captured.flash[0].body)
     expect(flashBody.model).toBe(FLASH_MODEL)
     // System is top-level field, not messages[].role:'system'
-    expect(flashBody.system).toContain('Tier escalation instruction')
+    expect(flashBody.system).toContain('Tier switching instruction')
     // The client's original system prompt is preserved alongside the contract.
     expect(flashBody.system).toContain('You are a helpful coding agent.')
     // Authorization was forwarded via x-api-key header.
@@ -186,7 +186,7 @@ describe('escalate proxy e2e', () => {
     expect(proBody.model).toBe(PRO_MODEL)
     // The pro-side contract teaches the pro model about the downgrade
     // marker (<<<NEEDS_FLASH>>>) so it can voluntarily step down.
-    expect(proBody.system).toContain('Cost-aware tier switching instruction')
+    expect(proBody.system).toContain('Tier switching instruction')
     expect(proBody.system).toContain('strong tier')
     expect(proBody.system).toContain('`<<<NEEDS_FLASH>>>`')
     // Client system prompt is also preserved on the pro retry.

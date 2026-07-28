@@ -18,9 +18,9 @@ const FLASH = 'deepseek-v4-flash'
 const PRO = 'deepseek-v4-pro'
 
 describe('escalationContract()', () => {
-  it('returns the full ladder contract for the flash model', () => {
+  it('returns the tier switching contract for the flash model', () => {
     const out = escalationContract(FLASH, PRO)
-    expect(out).toContain('Tier escalation instruction')
+    expect(out).toContain('Tier switching instruction')
     expect(out).toContain('fast/cheap tier')
     expect(out).toContain('`deepseek-v4-flash`')
     expect(out).toContain('`deepseek-v4-pro`')
@@ -32,13 +32,13 @@ describe('escalationContract()', () => {
 
   it('returns the downgrade contract for the pro model', () => {
     const out = escalationContract(PRO, PRO)
-    expect(out).toContain('Cost-aware tier switching instruction')
+    expect(out).toContain('Tier switching instruction')
     expect(out).toContain('strong tier')
     expect(out).toContain('`deepseek-v4-pro`')
     expect(out).toContain('`<<<NEEDS_FLASH>>>`')
     expect(out).toContain('`<<<NEEDS_FLASH: <one-sentence reason>>>>`')
     expect(out).toMatch(/ENTIRE response/i)
-    expect(out).toMatch(/`<<<NEEDS_PRO>>>`.*no-op/i)
+    expect(out).toMatch(/`<<<NEEDS_PRO>>>`.*NO-OP/i)
     expect(out).not.toContain('Two accepted forms: `<<<NEEDS_PRO: <one-sentence reason>>>>`')
   })
 
@@ -48,11 +48,12 @@ describe('escalationContract()', () => {
     expect(out).toContain('`my-custom-flash-7b`')
   })
 
-  it('mentions proactive escalation scenarios (ambiguous, stuck, tool failure)', () => {
+  it('does NOT include proactive escalation scenarios (removed in favor of forced rules)', () => {
     const out = escalationContract(FLASH, PRO)
-    expect(out).toMatch(/AMBIGUOUS.*UNCLEAR/i)
-    expect(out).toMatch(/STUCK.*spinning/i)
-    expect(out).toMatch(/TOOL CALL FAILURE/i)
+    expect(out).not.toMatch(/AMBIGUOUS.*UNCLEAR/i)
+    expect(out).not.toMatch(/STUCK.*spinning/i)
+    expect(out).not.toMatch(/TOOL CALL FAILURE/i)
+    expect(out).not.toMatch(/Escalate EARLY/i)
   })
 })
 
@@ -64,7 +65,7 @@ describe('injectContract()', () => {
     )
     expect(typeof out['system']).toBe('string')
     expect(out['system'] as string).toContain('You are a coding assistant.')
-    expect(out['system'] as string).toContain('Tier escalation instruction')
+    expect(out['system'] as string).toContain('Tier switching instruction')
     expect(out['model'] as string).toBe(FLASH)
   })
 
@@ -74,7 +75,7 @@ describe('injectContract()', () => {
       FLASH, PRO
     )
     expect(typeof out['system']).toBe('string')
-    expect(out['system'] as string).toContain('Tier escalation instruction')
+    expect(out['system'] as string).toContain('Tier switching instruction')
   })
 
   it('forces the model to the flash ID', () => {
@@ -91,7 +92,7 @@ describe('injectContract()', () => {
       FLASH, PRO
     )
     const twice = injectContract(once, FLASH, PRO)
-    const count = (twice.system as string).match(/Tier escalation instruction/g)?.length ?? 0
+    const count = (twice.system as string).match(/Tier switching instruction/g)?.length ?? 0
     expect(count).toBe(1)
   })
 
@@ -147,7 +148,7 @@ describe('injectContract()', () => {
     expect(blocks[0]['cache_control']).toEqual({ type: 'ephemeral', ttl: '1h' })
     // Contract appended as a new text block.
     expect(blocks[1]['type']).toBe('text')
-    expect(blocks[1]['text'] as string).toContain('Tier escalation instruction')
+    expect(blocks[1]['text'] as string).toContain('Tier switching instruction')
     // The client's prompt text was NOT folded into the contract block.
     expect(blocks[1]['text'] as string).not.toContain('You are the Zed coding agent.')
   })
@@ -165,7 +166,7 @@ describe('injectContract()', () => {
     // Still only one original + one contract block.
     expect(blocks.length).toBe(2)
     const contractCount = blocks.filter(
-      (b) => typeof b['text'] === 'string' && (b['text'] as string).includes('Tier escalation instruction'),
+      (b) => typeof b['text'] === 'string' && (b['text'] as string).includes('Tier switching instruction'),
     ).length
     expect(contractCount).toBe(1)
   })

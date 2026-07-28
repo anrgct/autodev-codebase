@@ -69,7 +69,7 @@ import {
 } from './anthropic-protocol'
 import { detectEscalationMarker, detectMarkerPrefix, stripNeedsProMarker } from './detector'
 import { SseLineBuffer, type SseLine } from './sse-buffer'
-import type { DispatchResult, EscalateConfig } from './types'
+import type { DispatchResult, EscalateConfig, EscalationReason } from './types'
 import { StickyStore } from './sticky'
 
 /**
@@ -105,6 +105,26 @@ function extractChatThinking(body: string): string {
     .filter((b): b is AnthropicContentBlock & { thinking: string } => b.type === 'thinking' && typeof b.thinking === 'string')
     .map((b) => b.thinking as string)
     .join('')
+}
+
+/**
+ * Inject a forced-escalation announcement as a thinking block at the head of
+ * the pro response's content array (non-stream direct-pro path). Used by
+ * forced self-report to surface the proxy-internal marker — which rule
+ * triggered the escalation — to the client's think panel.
+ */
+function injectForcedAnnounceNonStream(proResponseText: string, announce: string): Buffer {
+  const parsed = parseNonStreamResponse(proResponseText)
+  if (!parsed) {
+    // Unparseable — fall back to the stripped text (announce lost, but don't break the response).
+    return Buffer.from(stripNeedsProMarker(proResponseText), 'utf-8')
+  }
+  const newContent: AnthropicContentBlock[] = [
+    { type: 'thinking', thinking: announce },
+    ...parsed.content,
+  ]
+  const newBody = JSON.stringify({ ...parsed, content: newContent })
+  return Buffer.from(newBody, 'utf-8')
 }
 
 /** Internal — never throw across the dispatcher boundary; convert to a structured error result. */
@@ -728,7 +748,14 @@ export class EscalateDispatcher {
     this.logger = opts.logger ?? {}
     this.fetchImpl = opts.fetchImpl ?? (fetch as unknown as typeof fetch)
     this.pool = opts.dispatcher
-    this.stickyStore = this.config.stickyProTtlMs > 0
+    // Sticky pro is disabled when forced-advisor is active in self-report mode:
+    // forced is deterministic (re-evaluated every request by message shape),
+    // sticky is probabilistic (memorizes past escalations). Mixing them would
+    // let a forced escalation "stick" and bypass flash on later requests that
+    // should not escalate, breaking the per-request rule semantics.
+    const forcedActive = this.config.mode === 'self-report'
+      && resolveForceAdvisorRules(this.config.forceAdvisor) !== false
+    this.stickyStore = this.config.stickyProTtlMs > 0 && !forcedActive
       ? new StickyStore({ ttlMs: this.config.stickyProTtlMs })
       : null
     if (this.stickyStore) {
@@ -985,6 +1012,25 @@ export class EscalateDispatcher {
       return this.dispatchAdvisorNonStream(rawBody, clientHeaders, clientSignal)
     }
 
+    // Forced self-report: deterministically escalate to pro based on message
+    // shape (user-turn / tool-error / tool-count). Evaluated BEFORE sticky
+    // lookup — forced is deterministic (per-request rules), sticky is
+    // probabilistic (memorized). When forced is active in self-report mode,
+    // stickyStore is null (see constructor), so this is the only early-exit.
+    const forcedRules = resolveForceAdvisorRules(this.config.forceAdvisor)
+    if (forcedRules && this.config.mode === 'self-report') {
+      const msgs = extractMessages(rawBody)
+      const trigger = msgs ? detectForcedAdvisor(msgs) : null
+      if (trigger && isTriggerEnabled(trigger, forcedRules)) {
+        const announce = `--- [proxy: forced escalate by rule "${trigger.type}" — flash skipped, direct pro] ---`
+        this.logger.info?.(`[escalate] forced self-report (${trigger.type}) — skipping flash, direct pro`)
+        return this.dispatchDirectPro(rawBody, isStream, clientHeaders, clientSignal, {
+          proReason: 'forced',
+          announce,
+        })
+      }
+    }
+
     // Sticky pro: if this conversation prefix was recently escalated, skip flash.
     if (this.stickyStore) {
       const msgs = extractMessages(rawBody)
@@ -1011,19 +1057,23 @@ export class EscalateDispatcher {
     rawBody: unknown,
     isStream: boolean,
     clientHeaders: Record<string, string | string[] | undefined>,
-    clientSignal?: AbortSignal
+    clientSignal?: AbortSignal,
+    opts?: { proReason?: EscalationReason; announce?: string }
   ): Promise<DispatchResult> {
     if (isStream) {
-      return this.dispatchDirectProStream(rawBody, clientHeaders, clientSignal)
+      return this.dispatchDirectProStream(rawBody, clientHeaders, clientSignal, opts)
     }
-    return this.dispatchDirectProNonStream(rawBody, clientHeaders, clientSignal)
+    return this.dispatchDirectProNonStream(rawBody, clientHeaders, clientSignal, opts)
   }
 
   private async dispatchDirectProNonStream(
     rawBody: unknown,
     clientHeaders: Record<string, string | string[] | undefined>,
-    clientSignal?: AbortSignal
+    clientSignal?: AbortSignal,
+    opts?: { proReason?: EscalationReason; announce?: string }
   ): Promise<DispatchResult> {
+    const proReason = opts?.proReason ?? 'passthrough'
+    const announce = opts?.announce
     const proBody = this.buildProBody(rawBody)
     const proResp = await this.callUpstream(proBody, clientHeaders, clientSignal)
     const path: Array<'flash' | 'pro'> = ['pro']
@@ -1085,11 +1135,13 @@ export class EscalateDispatcher {
 
     return {
       finalModel: 'pro',
-      reason: 'passthrough',
+      reason: proReason,
       path,
       status: proResp.status,
       headers: buildResponseHeaders(proResp.headers, annotationHeaders({ finalModel: 'pro', path })),
-      body: Buffer.from(stripNeedsProMarker(proText), 'utf-8'),
+      body: announce
+        ? injectForcedAnnounceNonStream(proText, announce)
+        : Buffer.from(stripNeedsProMarker(proText), 'utf-8'),
       isStream: false,
     }
   }
@@ -1097,8 +1149,11 @@ export class EscalateDispatcher {
   private async dispatchDirectProStream(
     rawBody: unknown,
     clientHeaders: Record<string, string | string[] | undefined>,
-    clientSignal?: AbortSignal
+    clientSignal?: AbortSignal,
+    opts?: { proReason?: EscalationReason; announce?: string }
   ): Promise<DispatchResult> {
+    const proReason = opts?.proReason ?? 'passthrough'
+    const announce = opts?.announce
     const proBody = this.buildProBody(rawBody)
     const proResp = await this.callUpstream(proBody, clientHeaders, clientSignal)
 
@@ -1141,7 +1196,16 @@ export class EscalateDispatcher {
     const passthrough = new ReadableStream<Uint8Array>({
       async start(controller) {
         try {
-          const proResult = await dispatcher.peekTierStream(controller, proReader, 'flash', rewriter)
+          if (announce) {
+            // Forced self-report: synthesize message_start + announce thinking
+            // block BEFORE pro stream, so the client sees the marker in the
+            // think panel. pro's own message_start is swallowed below.
+            controller.enqueue(buildProtoMessageStart(dispatcher.config.proModel))
+            controller.enqueue(buildThinkingBlockBytes(announce, rewriter))
+          }
+          const proResult = await dispatcher.peekTierStream(controller, proReader, 'flash', rewriter, {
+            swallowMessageStart: !!announce,
+          })
           if (proResult.outcome === 'done') {
             currentReader = null
             controller.close()
@@ -1183,7 +1247,7 @@ export class EscalateDispatcher {
 
     return {
       finalModel: 'pro',
-      reason: 'passthrough',
+      reason: proReason,
       path: ['pro'],
       status: proResp.status,
       headers: buildResponseHeaders(proResp.headers, {}),
@@ -1223,6 +1287,48 @@ export class EscalateDispatcher {
     const flashDetect = detectEscalationMarker(flashContent)
 
     if (!flashDetect.matched) {
+      // ---- Forced self-report: task-done rule ----
+      // flash answered without an escalation marker. If the task-done rule is
+      // enabled and flash produced no tool_use, re-answer on pro (flash content
+      // is discarded — it was never sent to the client in non-stream mode).
+      const forcedRulesTd = resolveForceAdvisorRules(this.config.forceAdvisor)
+      if (forcedRulesTd && this.config.mode === 'self-report'
+          && isTriggerEnabled({ type: 'task-done', question: FORCE_ADVISOR_TASK_DONE_QUESTION }, forcedRulesTd)) {
+        const flashParsedTd = parseNonStreamResponse(flashText)
+        const flashHadToolUse = flashParsedTd
+          ? flashParsedTd.content.some((b) => b.type === 'tool_use')
+          : false
+        if (!flashHadToolUse) {
+          this.logger.info?.(`[escalate] forced self-report (task-done) — flash answered without tools, re-answering on pro`)
+          path.push('pro')
+          const proBodyTd = this.buildProBody(rawBody)
+          const proRespTd = await this.callUpstream(proBodyTd, clientHeaders, clientSignal)
+          if (!proRespTd.ok) {
+            const errBuf = Buffer.from(await proRespTd.arrayBuffer())
+            return {
+              finalModel: 'pro',
+              reason: 'forced',
+              path,
+              status: proRespTd.status,
+              headers: buildResponseHeaders(proRespTd.headers, annotationHeaders({ finalModel: 'pro', path })),
+              body: errBuf,
+              isStream: false,
+            }
+          }
+          const proTextTd = await proRespTd.text()
+          const announceTd = `--- [proxy: forced escalate by rule "task-done" — pro reanswering] ---`
+          return {
+            finalModel: 'pro',
+            reason: 'forced',
+            path,
+            status: proRespTd.status,
+            headers: buildResponseHeaders(proRespTd.headers, annotationHeaders({ finalModel: 'pro', path })),
+            body: injectForcedAnnounceNonStream(proTextTd, announceTd),
+            isStream: false,
+          }
+        }
+      }
+
       return {
         finalModel: 'flash',
         reason: 'non-stream',
@@ -1374,6 +1480,14 @@ export class EscalateDispatcher {
     const rewriter = new ContentBlockIndexRewriter()
     rewriter.reset()
 
+    // task-done rule: when enabled, flash's termination events are swallowed
+    // so a pro sub-stream can be appended after flash. Evaluated once.
+    const taskDoneEnabled = dispatcher.config.mode === 'self-report'
+      && (() => {
+        const r = resolveForceAdvisorRules(dispatcher.config.forceAdvisor)
+        return r !== false && isTriggerEnabled({ type: 'task-done', question: FORCE_ADVISOR_TASK_DONE_QUESTION }, r)
+      })()
+
     const passthrough = new ReadableStream<Uint8Array>({
       async start(controller) {
         try {
@@ -1383,8 +1497,61 @@ export class EscalateDispatcher {
           // marker is injected as a delta, not a separate thinking block).
           const flashResult = await dispatcher.peekTierStream(controller, flashReader, 'pro', rewriter, {
             swallowThinkingStop: true,
+            swallowTermination: taskDoneEnabled,
           })
           if (flashResult.outcome === 'done') {
+            // ---- task-done rule: flash answered without NEEDS_PRO. ----
+            // If enabled and flash produced no tool_use, append a pro
+            // sub-stream as text_delta (flash content already streamed).
+            if (taskDoneEnabled && !flashResult.hadToolUse) {
+              const announceTd = `--- [proxy: forced escalate by rule "task-done" — pro reanswering] ---`
+              dispatcher.logger.info?.(`[escalate] forced self-report (task-done) — appending pro`)
+
+              // Open a text block: forced marker + pro's thinking/text (all as
+              // text_delta). The block stays open so pro's thinking/text append
+              // to it; pro's tool_use closes it and passes through as an
+              // independent block (handled by streamProAsTextWithTools).
+              const textIdx = rewriter.allocate()
+              controller.enqueue(Buffer.from(
+                `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: textIdx, content_block: { type: 'text', text: '' } })}\n\n` +
+                `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: announceTd + '\n\n' } })}\n\n`,
+                'utf-8'
+              ))
+
+              // Call pro: thinking+text → text_delta on textIdx, tool_use →
+              // transparent independent block. streamProAsTextWithTools closes
+              // the text block and emits message_delta+message_stop on end.
+              const proBodyTd = dispatcher.buildProBody(rawBody)
+              const proRespTd = await dispatcher.callUpstream(proBodyTd, clientHeaders, localSignal)
+              if (!proRespTd.ok || !proRespTd.body) {
+                const errText = proRespTd.body ? await proRespTd.text().catch(() => '') : ''
+                controller.enqueue(Buffer.from(
+                  `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: textIdx })}\n\n`,
+                  'utf-8'
+                ))
+                controller.enqueue(buildProtoProxyError(proRespTd.status, errText, dispatcher.config.proModel, rewriter))
+                currentReader = null
+                controller.close()
+                return
+              }
+
+              const proReaderTd = proRespTd.body.getReader()
+              currentReader = proReaderTd
+              await dispatcher.streamProAsTextWithTools(proReaderTd, controller, textIdx, rewriter)
+
+              currentReader = null
+              controller.close()
+              return
+            }
+
+            // Non-task-done: re-synthesize swallowed termination events + close
+            if (flashResult.stopReason) {
+              controller.enqueue(Buffer.from(
+                `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: flashResult.stopReason, stop_sequence: null }, usage: { output_tokens: 0 } })}\n\n` +
+                `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+                'utf-8'
+              ))
+            }
             controller.close()
             return
           }
@@ -1513,18 +1680,23 @@ export class EscalateDispatcher {
       forceThinkingIndex?: number
       /** Swallow message_start entirely (intermediate sub-streams — only the first sub-stream's message_start should reach the client). */
       swallowMessageStart?: boolean
+      /** Swallow message_delta + message_stop (task-done mode: the caller will append a pro sub-stream and emit its own termination). stopReason is captured for the caller to re-synthesize if needed. */
+      swallowTermination?: boolean
     },
-  ): Promise<{ outcome: 'done' } | { outcome: 'switched'; reason?: string; lastThinkingIndex?: number }> {
+  ): Promise<{ outcome: 'done'; hadToolUse?: boolean; stopReason?: string; lastThinkingIndex?: number } | { outcome: 'switched'; reason?: string; lastThinkingIndex?: number }> {
     const swallowThinkingStop = options?.swallowThinkingStop ?? false
     const swallowThinkingStart = options?.swallowThinkingStart ?? false
     const forceThinkingIndex = options?.forceThinkingIndex
     const swallowMessageStart = options?.swallowMessageStart ?? false
+    const swallowTermination = options?.swallowTermination ?? false
     rewriter.beginSubStream()
     const sseBuf = new SseLineBuffer()
     let textBlockAcc = ''          // Accumulated text_delta.text for marker detection
     let textBlockBufferedBytes: Uint8Array | null = null  // Buffered bytes for the current text block
     let bufferingTextBlock = false // True when we're inside a text block (start seen, not yet stopped)
     let mode: 'peeking' | 'passthrough' = 'peeking'
+    let hadToolUse = false         // task-done: did the sub-stream contain a tool_use block?
+    let stopReason: string | undefined  // task-done: captured from message_delta when swallowTermination
     // --- thinking-block fusion state ---
     // When fusing flash + pro thinking into ONE client block, flash's thinking
     // stop is swallowed (block left open), the marker is injected as a delta,
@@ -1533,6 +1705,7 @@ export class EscalateDispatcher {
     let inThinkingBlock = false                 // currently inside a thinking content block
     let lastThinkingIndex: number | undefined   // rewritten index of the most recent thinking block
     let pendingThinkingStopBytes: Uint8Array | null = null  // buffered thinking stop (flushed on 'done')
+    let swallowNextBlank = false  // thinking stop's trailing blank line must be buffered too (not forwarded early)
     // --- pending event: line (event:/data: pairing) ---
     // A content_block_* `event:` line is deferred until its `data:` line
     // arrives, then disposed into the SAME bucket as the data: line. This
@@ -1561,6 +1734,13 @@ export class EscalateDispatcher {
      * Flush the buffered text block to the controller, rewriting indices.
      */
     const flushTextBlock = () => {
+      // Flush any buffered thinking stop FIRST — it arrived before the text
+      // block started (SSE order: thinking_stop → text_start), so it must
+      // precede the text block in the client stream.
+      if (pendingThinkingStopBytes !== null) {
+        controller.enqueue(pendingThinkingStopBytes)
+        pendingThinkingStopBytes = null
+      }
       if (textBlockBufferedBytes !== null) {
         controller.enqueue(textBlockBufferedBytes)
         textBlockBufferedBytes = null
@@ -1578,7 +1758,7 @@ export class EscalateDispatcher {
           pendingThinkingStopBytes = null
         }
         flushTextBlock()
-        return { outcome: 'done' }
+        return { outcome: 'done', hadToolUse, stopReason, lastThinkingIndex }
       }
       if (!value || value.length === 0) continue
 
@@ -1587,7 +1767,27 @@ export class EscalateDispatcher {
         // index rewriting (since synthetic events may have been injected).
         const { lines } = sseBuf.feed(value)
         for (const line of lines) {
-          if (rewriter && line.anthropicEvent) {
+          // Swallow termination event: lines (task-done mode) — must pair with
+          // the data: line swallow below, otherwise orphan event: lines leak.
+          if (swallowTermination && line.isEvent &&
+              (line.eventType === 'message_delta' || line.eventType === 'message_stop')) {
+            continue
+          }
+          if (line.anthropicEvent) {
+            const ev = line.anthropicEvent
+            // Track tool_use for task-done detection
+            if (ev.type === 'content_block_start') {
+              const ct = (ev as ContentBlockStartEvent).content_block
+              if (ct && typeof ct === 'object' && 'type' in ct && ct.type === 'tool_use') hadToolUse = true
+            }
+            // Swallow termination events when requested (task-done mode)
+            if (swallowTermination && (ev.type === 'message_delta' || ev.type === 'message_stop')) {
+              if (ev.type === 'message_delta') {
+                const sr = (ev as { delta?: { stop_reason?: string } }).delta?.stop_reason
+                if (sr) stopReason = sr
+              }
+              continue
+            }
             controller.enqueue(rewriteIndexInLine(line, rewriter))
           } else {
             controller.enqueue(line.bytes)
@@ -1623,10 +1823,21 @@ export class EscalateDispatcher {
           if (swallowMessageStart && line.isEvent && line.eventType === 'message_start') {
             continue
           }
+          // Swallow termination event: lines (task-done mode) — paired with
+          // the data: line swallow in the event handlers below.
+          if (swallowTermination && line.isEvent &&
+              (line.eventType === 'message_delta' || line.eventType === 'message_stop')) {
+            continue
+          }
           // Other non-data lines (blank separators, ping/message_delta/message_stop
           // event: lines) — forward, or buffer if inside a text block.
           if (bufferingTextBlock) {
             textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, line.bytes)
+          } else if (swallowNextBlank && !line.isEvent) {
+            // Blank line terminating the swallowed thinking-stop SSE event —
+            // buffer it with the rest so the event stays complete on flush.
+            pendingThinkingStopBytes = concatBytes(pendingThinkingStopBytes, line.bytes)
+            swallowNextBlank = false
           } else {
             controller.enqueue(line.bytes)
           }
@@ -1692,6 +1903,17 @@ export class EscalateDispatcher {
             if (leftover !== null) controller.enqueue(leftover)
             break
           }
+          // Optimization: if we've accumulated 2+ leading newlines (and
+          // nothing else), this is almost certainly not a marker — the
+          // contract tolerates a SINGLE leading \n. Flush early to avoid
+          // buffering the entire text block until content_block_stop.
+          if (textBlockAcc.length > 1 && textBlockAcc.trimStart().length === 0) {
+            flushTextBlock()
+            mode = 'passthrough'
+            flushRemainingLines(controller, lines, li + 1, rewriter)
+            if (leftover !== null) controller.enqueue(leftover)
+            break
+          }
           continue
         }
 
@@ -1730,6 +1952,9 @@ export class EscalateDispatcher {
               textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(line, rewriter))
             } else {
               // tool_use or other — forward.
+              if (event.content_block.type === 'tool_use') {
+                hadToolUse = true
+              }
               if (bufferingTextBlock) {
                 flushPendingEventTo('text')
                 textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(line, rewriter))
@@ -1745,13 +1970,15 @@ export class EscalateDispatcher {
         // --- content_block_stop: end of a block ---
         if (event.type === 'content_block_stop') {
           if (bufferingTextBlock) {
-            // End of the text block. We've accumulated the full content,
-            // but haven't flushed (no marker detected yet). Keep buffering
-            // the stop event as well — it will be flushed when no-marker
-            // is decided, OR discarded on marker match.
+            // End of the text block. Flush everything now (thinking stop +
+            // complete text block) so subsequent blocks (e.g. tool_use) don't
+            // overtake buffered content. Without this, if the text delta was
+            // 'need-more' (never hit 'no-marker'), the buffered thinking stop
+            // and text block would only flush at reader-done — AFTER any
+            // tool_use blocks that arrived in between.
             flushPendingEventTo('text')
             textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(line, rewriter))
-            bufferingTextBlock = false
+            flushTextBlock()
           } else if (inThinkingBlock) {
             // End of a thinking block.
             inThinkingBlock = false
@@ -1762,6 +1989,7 @@ export class EscalateDispatcher {
               // 'switched' it is discarded so the fused block continues.
               flushPendingEventTo('thinkingStop')
               pendingThinkingStopBytes = concatBytes(pendingThinkingStopBytes, rewriteIndexInLine(line, rewriter, thinkForceIdx))
+              swallowNextBlank = true
             } else {
               flushPendingEventTo('client')
               controller.enqueue(rewriteIndexInLine(line, rewriter, thinkForceIdx))
@@ -1774,22 +2002,30 @@ export class EscalateDispatcher {
           continue
         }
 
-        // --- message_delta: forward (only arrives when stream ends naturally;
-        //     marker detection cancels the reader before these can arrive) ---
+        // --- message_delta: forward unless swallowTermination (task-done mode
+        //     captures stopReason and suppresses it; the caller appends a pro
+        //     sub-stream and emits its own termination) ---
         if (event.type === 'message_delta') {
           if (bufferingTextBlock) {
             flushTextBlock()
           }
-          controller.enqueue(rewriteIndexInLine(line, rewriter))
+          if (swallowTermination) {
+            const sr = (event as { delta?: { stop_reason?: string } }).delta?.stop_reason
+            if (sr) stopReason = sr
+          } else {
+            controller.enqueue(rewriteIndexInLine(line, rewriter))
+          }
           continue
         }
 
-        // --- message_stop: forward (terminal event for the final sub-stream) ---
+        // --- message_stop: forward unless swallowTermination ---
         if (event.type === 'message_stop') {
           if (bufferingTextBlock) {
             flushTextBlock()
           }
-          controller.enqueue(rewriteIndexInLine(line, rewriter))
+          if (!swallowTermination) {
+            controller.enqueue(rewriteIndexInLine(line, rewriter))
+          }
           continue
         }
 
@@ -1801,7 +2037,11 @@ export class EscalateDispatcher {
           continue
         }
 
-        // --- ping: forward ---
+        // --- ping / input_json_delta / signature_delta / other: forward ---
+        // flushPendingEventTo is REQUIRED here: content_block_delta event:
+        // lines (e.g. input_json_delta for tool_use args) are deferred above
+        // and would be orphaned without this flush.
+        flushPendingEventTo('client')
         controller.enqueue(rewriteIndexInLine(line, rewriter))
       }
 
@@ -2882,6 +3122,130 @@ export class EscalateDispatcher {
       }
     }
   }
+
+  /**
+   * Stream pro's response in task-done mode: rewrite pro's thinking_delta AND
+   * text_delta as text_delta appended to a single client text block (so the
+   * text panel shows a continuous flash-answer + pro-reanswer narrative).
+   * Pro's tool_use blocks pass through transparently as independent blocks
+   * (the text block is closed before the first tool_use, then tool_use
+   * start/delta/stop are forwarded with index rewriting).
+   *
+   * The caller opens the text block (content_block_start) and emits the forced
+   * marker delta BEFORE calling. This method closes the text block (if still
+   * open) and emits message_delta + message_stop on stream end.
+   *
+   * Implementation: ALL pro `event:` lines are skipped; each forwarded event
+   * is re-synthesized as a complete SSE frame to avoid orphan event: lines.
+   */
+  private async streamProAsTextWithTools(
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+    controller: ReadableStreamDefaultController<Uint8Array>,
+    textBlockIndex: number,
+    rewriter: ContentBlockIndexRewriter,
+  ): Promise<void> {
+    rewriter.beginSubStream()
+    const sseBuf = new SseLineBuffer()
+    let textBlockOpen = true
+    let proStopReason: string | undefined
+    let currentBlockType: 'thinking' | 'text' | null = null
+    const toolUseOrigIndices = new Set<number>()
+
+    const emit = (eventType: string, data: unknown): void => {
+      controller.enqueue(Buffer.from(`event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`, 'utf-8'))
+    }
+    const closeTextBlock = (): void => {
+      if (textBlockOpen) {
+        emit('content_block_stop', { type: 'content_block_stop', index: textBlockIndex })
+        textBlockOpen = false
+      }
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) {
+        closeTextBlock()
+        const sr = proStopReason ?? 'end_turn'
+        emit('message_delta', { type: 'message_delta', delta: { stop_reason: sr, stop_sequence: null }, usage: { output_tokens: 0 } })
+        emit('message_stop', { type: 'message_stop' })
+        return
+      }
+      if (!value || value.length === 0) continue
+      const { lines } = sseBuf.feed(value)
+      for (const line of lines) {
+        // Skip ALL event: lines — we synthesize our own SSE framing.
+        if (line.isEvent) continue
+        if (!line.isData || !line.anthropicEvent) continue
+        const event = line.anthropicEvent
+
+        // Message lifecycle → swallow, capture stopReason
+        if (event.type === 'message_start' || event.type === 'message_stop') continue
+        if (event.type === 'message_delta') {
+          const sr = (event as { delta?: { stop_reason?: string } }).delta?.stop_reason
+          if (sr) proStopReason = sr
+          continue
+        }
+
+        // content_block_delta
+        if (event.type === 'content_block_delta') {
+          const dt = event.delta.type
+          if (dt === 'thinking_delta') {
+            const t = (event.delta as { thinking?: string }).thinking
+            if (t && textBlockOpen) emit('content_block_delta', { type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: t } })
+            continue
+          }
+          if (dt === 'text_delta') {
+            const t = (event.delta as { text?: string }).text
+            if (t && textBlockOpen) emit('content_block_delta', { type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: t } })
+            continue
+          }
+          if (dt === 'input_json_delta') {
+            // tool_use input → forward to the tool_use block
+            const newIdx = rewriter.rewriteBlockIndex(event.index, false)
+            emit('content_block_delta', { type: 'content_block_delta', index: newIdx, delta: event.delta })
+            continue
+          }
+          // signature_delta etc → skip
+          continue
+        }
+
+        // content_block_start
+        if (event.type === 'content_block_start') {
+          const cb = (event as ContentBlockStartEvent).content_block
+          if (cb && typeof cb === 'object' && 'type' in cb && cb.type === 'tool_use') {
+            closeTextBlock()
+            toolUseOrigIndices.add(event.index)
+            const newIdx = rewriter.rewriteBlockIndex(event.index, true)
+            emit('content_block_start', { type: 'content_block_start', index: newIdx, content_block: cb })
+            continue
+          }
+          // thinking/text start → swallow, but insert a separator when
+          // switching block types so content doesn't run together.
+          const blockType = cb && typeof cb === 'object' && 'type' in cb ? (cb.type as string) : null
+          if (textBlockOpen && blockType === 'text' && currentBlockType === 'thinking') {
+            emit('content_block_delta', { type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: '\n' } })
+          }
+          if (blockType === 'thinking' || blockType === 'text') {
+            currentBlockType = blockType as 'thinking' | 'text'
+          }
+          continue
+        }
+
+        // content_block_stop
+        if (event.type === 'content_block_stop') {
+          if (toolUseOrigIndices.has(event.index)) {
+            const newIdx = rewriter.rewriteBlockIndex(event.index, false)
+            emit('content_block_stop', { type: 'content_block_stop', index: newIdx })
+            toolUseOrigIndices.delete(event.index)
+          }
+          // thinking/text stop → swallow
+          continue
+        }
+        // ping etc → skip
+      }
+    }
+  }
+
 }
 
 /** Build the singleton undici Pool for a given config. */

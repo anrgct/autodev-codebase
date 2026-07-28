@@ -171,7 +171,7 @@ describe('EscalateDispatcher', () => {
       const flashBodySent = JSON.parse(captured[0].init.body!)
       expect(flashBodySent.model).toBe(FLASH)
       // System is top-level Anthropic field, not messages[].role:'system'
-      expect(flashBodySent.system).toContain('Tier escalation instruction')
+      expect(flashBodySent.system).toContain('Tier switching instruction')
     })
 
     it('passes the marker reason through to the pro retry header', async () => {
@@ -602,7 +602,7 @@ describe('EscalateDispatcher', () => {
       expect(sentBody.model).toBe(FLASH)
       // System is top-level Anthropic field
       expect(sentBody.system).toContain('You are helpful.')
-      expect(sentBody.system).toContain('Tier escalation instruction')
+      expect(sentBody.system).toContain('Tier switching instruction')
     })
 
     it('self-report mode: strips tier-switch markers from replayed assistant history', async () => {
@@ -685,7 +685,7 @@ describe('EscalateDispatcher', () => {
       expect(proBody.model).toBe(PRO)
       // The pro retry now injects the pro-side contract (which mentions
       // `<<<NEEDS_FLASH>>>` so the pro model knows it can downgrade).
-      expect(proBody.system).toContain('Cost-aware tier switching instruction')
+      expect(proBody.system).toContain('Tier switching instruction')
       expect(proBody.system).toContain('strong tier')
       expect(proBody.system).toContain('`<<<NEEDS_FLASH>>>`')
     })
@@ -805,7 +805,7 @@ describe('EscalateDispatcher', () => {
       // self-report contract appended.
       expect(flashBody.system).toBe(clientSystemPrompt)
       expect(flashBody.system).not.toContain('[autodev-escalate-advisor]')
-      expect(flashBody.system).not.toContain('Tier escalation instruction')
+      expect(flashBody.system).not.toContain('Tier switching instruction')
       expect(flashBody.system).not.toContain('<<<NEEDS_PRO>>>')
       expect(flashBody.system).not.toContain('<<<NEEDS_FLASH>>>')
     })
@@ -2314,5 +2314,427 @@ describe('stripProxySwitchMarkersFromThinking', () => {
     const msgs: AnthropicMessage[] = [{ role: 'assistant', content: [{ type: 'thinking', thinking: original }] }]
     stripProxySwitchMarkersFromThinking(msgs)
     expect((msgs[0].content as AnthropicContentBlock[])[0].thinking).toBe(original)
+  })
+})
+
+describe('forced self-report mode', () => {
+  let captured: CapturedCall[]
+  let fetchMock: ReturnType<typeof vi.fn>
+  let responseQueue: Response[]
+
+  beforeEach(() => {
+    captured = []
+    responseQueue = []
+    fetchMock = vi.fn(async (...args: unknown[]) => {
+      const url = args[0] as string | URL | Request
+      const init = args[1] as { method?: string; headers?: Headers | Record<string, string>; body?: string } | undefined
+      const urlStr = typeof url === 'string' ? url : (url instanceof URL ? url.toString() : (url as Request).url)
+      const headersObj: Record<string, string> = {}
+      if (init?.headers) {
+        if (init.headers instanceof Headers) {
+          init.headers.forEach((v, k) => { headersObj[k] = v })
+        } else {
+          Object.assign(headersObj, init.headers)
+        }
+      }
+      captured.push({ url: urlStr, init: { ...(init ?? {}), headers: headersObj } })
+      const next = responseQueue.shift()
+      if (!next) throw new Error(`Mock fetch called with no queued response (call #${captured.length})`)
+      return next
+    })
+  })
+
+  function queueResponse(body: string | ReadableStream<Uint8Array>, opts?: { status?: number; headers?: Record<string, string> }): void {
+    responseQueue.push(mkResponse(body, opts))
+  }
+
+  function mkSseStream(chunks: string[]): ReadableStream<Uint8Array> {
+    const enc = new TextEncoder()
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(enc.encode(c))
+        controller.close()
+      },
+    })
+  }
+
+  async function drainStream(stream: ReadableStream<Uint8Array>): Promise<string> {
+    const reader = stream.getReader()
+    const dec = new TextDecoder()
+    let acc = ''
+    for (let i = 0; i < 200; i++) {
+      const { value, done } = await reader.read()
+      if (done) break
+      acc += dec.decode(value, { stream: true })
+    }
+    return acc
+  }
+
+  function parseSse(sseText: string): { content: string; thinking: string } {
+    let content = ''
+    let thinking = ''
+    for (const line of sseText.split('\n')) {
+      if (line.startsWith('data: ')) {
+        try {
+          const parsed = JSON.parse(line.slice(6))
+          if (parsed.type === 'content_block_delta' && parsed.delta?.type === 'text_delta') content += parsed.delta.text || ''
+          else if (parsed.type === 'content_block_delta' && parsed.delta?.type === 'thinking_delta') thinking += parsed.delta.thinking || ''
+        } catch { /* ignore */ }
+      }
+    }
+    return { content, thinking }
+  }
+
+  const MSG_START = '{"type":"message_start","message":{"id":"msg_x","type":"message","role":"assistant","content":[],"model":"x","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}'
+  const MSG_DELTA = '{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}'
+
+  // ---- pre-request rules (user-turn / tool-error / tool-count) ----
+
+  it('user-turn: skips flash, direct pro with announce thinking block (non-stream)', async () => {
+    queueResponse(anThrowResponse('pro answer'))
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: true }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }] }, false, {})
+
+    expect(out.finalModel).toBe('pro')
+    expect(out.reason).toBe('forced')
+    expect(captured).toHaveLength(1) // only pro, no flash call
+    expect(captured[0].init.body!).toContain(PRO)
+
+    const body = JSON.parse((out.body as Buffer).toString('utf-8'))
+    expect(body.content[0].type).toBe('thinking')
+    expect(body.content[0].thinking).toContain('forced escalate by rule "user-turn"')
+    expect(body.content[1].type).toBe('text')
+    expect(body.content[1].text).toBe('pro answer')
+  })
+
+  it('tool-error: direct pro when trailing tool_result is an error (non-stream)', async () => {
+    queueResponse(anThrowResponse('pro answer'))
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'tool-error' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({
+      messages: [
+        { role: 'user', content: 'do it' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'grep', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'Error: file not found' }] },
+      ],
+    }, false, {})
+
+    expect(out.finalModel).toBe('pro')
+    expect(out.reason).toBe('forced')
+    const body = JSON.parse((out.body as Buffer).toString('utf-8'))
+    expect(body.content[0].thinking).toContain('tool-error')
+  })
+
+  it('does NOT force when rules do not match (non-stream) — falls through to flash', async () => {
+    queueResponse(anThrowResponse('flash answer'))
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'tool-error' }), fetchImpl: fetchMock as never })
+    // user-turn shape, but only tool-error enabled → no match
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }] }, false, {})
+
+    expect(out.finalModel).toBe('flash')
+    expect(out.reason).toBe('non-stream')
+  })
+
+  it('user-turn (stream): direct pro, announce in think panel, single message_start', async () => {
+    const proStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pro answer"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      `event: message_delta\ndata: ${MSG_DELTA}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    queueResponse(proStream, { headers: { 'content-type': 'text/event-stream' } })
+
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: true }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], stream: true }, true, {})
+
+    expect(out.finalModel).toBe('pro')
+    expect(out.reason).toBe('forced')
+    expect(captured).toHaveLength(1) // only pro
+
+    const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+    const starts = (acc.match(/"type":"message_start"/g) || []).length
+    expect(starts).toBe(1)
+    const { thinking, content } = parseSse(acc)
+    expect(thinking).toContain('forced escalate by rule "user-turn"')
+    expect(content).toContain('pro answer')
+  })
+
+  // ---- sticky pro disabled when forced active ----
+
+  it('sticky pro is disabled when forced is active (even with stickyProTtlMs > 0)', async () => {
+    // forced enabled but messages don't match any rule → falls through to flash.
+    // flash emits NEEDS_PRO → pro. After upgrade, sticky should NOT store,
+    // so a second request with the same prefix re-walks flash.
+    const cfg = makeConfig({ forceAdvisor: 'tool-error', stickyProTtlMs: 300_000 })
+    const msgs = [{ role: 'user', content: 'hello' }] // user-turn, but only tool-error enabled
+
+    // First request: flash escalates
+    queueResponse(anThrowResponse('<<<NEEDS_PRO>>>'))
+    queueResponse(anThrowResponse('pro answer 1'))
+    const d = new EscalateDispatcher({ config: cfg, fetchImpl: fetchMock as never })
+    await d.dispatch({ messages: msgs }, false, {})
+    expect(captured).toHaveLength(2) // flash + pro
+
+    // Second request same prefix: if sticky were active it would skip flash (1 call).
+    // With sticky disabled, it re-walks flash.
+    captured = []
+    queueResponse(anThrowResponse('<<<NEEDS_PRO>>>'))
+    queueResponse(anThrowResponse('pro answer 2'))
+    await d.dispatch({ messages: msgs }, false, {})
+    expect(captured).toHaveLength(2) // flash + pro again — sticky did NOT hit
+  })
+
+  // ---- task-done rule ----
+
+  it('task-done (non-stream): flash answers without tool_use → pro reanswers', async () => {
+    queueResponse(anThrowResponse('flash answer')) // flash, no tool_use
+    queueResponse(anThrowResponse('pro answer'))   // pro reanswer
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }] }, false, {})
+
+    expect(out.finalModel).toBe('pro')
+    expect(out.reason).toBe('forced')
+    expect(captured).toHaveLength(2) // flash + pro
+    const body = JSON.parse((out.body as Buffer).toString('utf-8'))
+    expect(body.content[0].type).toBe('thinking')
+    expect(body.content[0].thinking).toContain('task-done')
+    expect(body.content[1].text).toBe('pro answer')
+  })
+
+  it('task-done (non-stream): NOT triggered when flash has tool_use', async () => {
+    queueResponse(anThrowToolUse('grep', { pattern: 'foo' })) // flash calls a tool
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }] }, false, {})
+
+    expect(out.finalModel).toBe('flash')
+    expect(out.reason).toBe('non-stream')
+    expect(captured).toHaveLength(1) // only flash, no pro
+  })
+
+  it('task-done (stream): flash passthrough + pro appended as text_delta', async () => {
+    const flashStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"flash think"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"flash answer"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+      `event: message_delta\ndata: ${MSG_DELTA}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    const proStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"pro think"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"pro answer"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+      `event: message_delta\ndata: ${MSG_DELTA}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+    queueResponse(proStream, { headers: { 'content-type': 'text/event-stream' } })
+
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], stream: true }, true, {})
+
+    const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+    // flash content passed through
+    expect(acc).toContain('flash think')
+    expect(acc).toContain('flash answer')
+    // pro appended (thinking + text both rewritten as text_delta)
+    expect(acc).toContain('pro think')
+    expect(acc).toContain('pro answer')
+    // task-done marker present
+    expect(acc).toContain('task-done')
+    // only ONE message_start (flash's; pro's swallowed)
+    const starts = (acc.match(/"type":"message_start"/g) || []).length
+    expect(starts).toBe(1)
+    // pro thinking is rewritten as text_delta → in content, NOT in thinking
+    const { content, thinking } = parseSse(acc)
+    expect(content).toContain('pro think')
+    expect(thinking).not.toContain('pro think')
+  })
+
+  it('task-done (stream): NOT triggered when flash has tool_use', async () => {
+    const flashStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"grep","input":{}}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], stream: true }, true, {})
+
+    const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+    // No pro appended
+    expect(acc).not.toContain('task-done')
+    expect(captured).toHaveLength(1) // only flash
+  })
+
+  it('task-done (stream): pro tool_use passes through to client unchanged', async () => {
+    const flashStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"flash answer"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      `event: message_delta\ndata: ${MSG_DELTA}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    const proStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"grep","input":{}}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+    queueResponse(proStream, { headers: { 'content-type': 'text/event-stream' } })
+
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], stream: true }, true, {})
+
+    const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+    // pro's tool_use block reached the client unchanged
+    expect(acc).toContain('"type":"tool_use"')
+    expect(acc).toContain('"name":"grep"')
+    // stop_reason is tool_use (pro's tool call is the final outcome)
+    expect(acc).toContain('"stop_reason":"tool_use"')
+    // only ONE message_start
+    const starts = (acc.match(/"type":"message_start"/g) || []).length
+    expect(starts).toBe(1)
+  })
+
+  it('task-done (stream): no orphan event: lines, thinking stop precedes marker', async () => {
+    // Reproduces the real upstream shape: flash emits thinking + text, then
+    // terminates. The proxy must swallow flash's termination events ENTIRELY
+    // (event: + data:), and the buffered thinking stop must flush BEFORE the
+    // forced marker text block — not after message_stop.
+    const flashStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"flash think"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"flash answer"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+      `event: message_delta\ndata: ${MSG_DELTA}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    const proStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pro answer"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      `event: message_delta\ndata: ${MSG_DELTA}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+    queueResponse(proStream, { headers: { 'content-type': 'text/event-stream' } })
+
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], stream: true }, true, {})
+
+    const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+    const lines = acc.split('\n')
+
+    // 1. No orphan event: lines — every event: must be immediately followed by data:
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith('event: ')) {
+        expect(lines[i + 1].startsWith('data: ')).toBe(true)
+      }
+    }
+
+    // 2. flash's thinking stop (content_block_stop index:0) must appear BEFORE
+    //    the forced marker text block (contains 'forced escalate').
+    const thinkingStopIdx = lines.findIndex(l => l.includes('"content_block_stop"') && l.includes('"index":0'))
+    const forcedMarkerIdx = lines.findIndex(l => l.includes('forced escalate'))
+    expect(thinkingStopIdx).toBeGreaterThan(-1)
+    expect(forcedMarkerIdx).toBeGreaterThan(-1)
+    expect(thinkingStopIdx).toBeLessThan(forcedMarkerIdx)
+
+    // 3. message_stop appears exactly once (at the very end, from pro)
+    const msgStops = lines.filter(l => l.includes('"type":"message_stop"'))
+    expect(msgStops).toHaveLength(1)
+
+    // 4. SSE events are properly separated by blank lines — no `}\nevent:`
+    //    (data JSON close immediately followed by event: line = missing separator).
+    expect(acc).not.toMatch(/\}\nevent:/)
+  })
+
+  it('flash tool_use (stream): input_json_delta event: lines are not orphaned', async () => {
+    // Regression: peekTierStream's fallback for unmatched content_block_delta
+    // (e.g. input_json_delta) did not flush the deferred event: line, causing
+    // orphan data: lines with no preceding event: line.
+    const flashStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":"}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\"foo\\"}"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], stream: true }, true, {})
+
+    const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+    const lines = acc.split('\n')
+    // No orphan event: lines — every event: must be immediately followed by data:
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith('event: ')) {
+        expect(lines[i + 1].startsWith('data: ')).toBe(true)
+      }
+    }
+    // input_json_delta deltas present
+    const jsonDeltas = lines.filter(l => l.includes('input_json_delta'))
+    expect(jsonDeltas.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('flash thinking + text(\\n only) + tool_use: correct block order', async () => {
+    // Reproduces: text_delta "\n" → detectMarkerPrefix returns 'need-more' →
+    // flushTextBlock not called at delta time. Without the fix, thinking stop
+    // and text block only flush at reader-done, AFTER tool_use forwarded.
+    const flashStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"\\n"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":2}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], stream: true }, true, {})
+
+    const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+    const lines = acc.split('\n')
+
+    // Verify block order: thinking(0) stop → text(1) start → tool_use(2) start
+    const thinkingStopIdx = lines.findIndex(l => l.includes('"content_block_stop"') && l.includes('"index":0'))
+    const textStartIdx = lines.findIndex(l => l.includes('"content_block_start"') && l.includes('"index":1'))
+    const toolUseStartIdx = lines.findIndex(l => l.includes('"tool_use"'))
+
+    expect(thinkingStopIdx).toBeGreaterThan(-1)
+    expect(textStartIdx).toBeGreaterThan(-1)
+    expect(toolUseStartIdx).toBeGreaterThan(-1)
+    // thinking stop BEFORE text start BEFORE tool_use
+    expect(thinkingStopIdx).toBeLessThan(textStartIdx)
+    expect(textStartIdx).toBeLessThan(toolUseStartIdx)
   })
 })
