@@ -30,7 +30,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { EscalateDispatcher, detectForcedAdvisor, resolveForceAdvisorRules, isTriggerEnabled, isToolResultError } from '../dispatcher'
 import type { ForcedAdvisorTrigger, ForcedAdvisorRuleName } from '../dispatcher'
-import { stripAdvisorMarkersFromThinking, ADVISOR_CONSULT_TAG } from '../anthropic-protocol'
+import { stripAdvisorMarkersFromThinking, stripProxySwitchMarkersFromThinking, stripProxySwitchMarkersFromText, ADVISOR_CONSULT_TAG } from '../anthropic-protocol'
 import type { AnthropicMessage, AnthropicContentBlock } from '../anthropic-protocol'
 import type { EscalateConfig } from '../types'
 
@@ -323,6 +323,114 @@ describe('EscalateDispatcher', () => {
       expect(captured).toHaveLength(2)
     })
 
+    it('fuses flash + pro thinking into a SINGLE thinking content block (no split)', async () => {
+      // Regression: previously flash thinking, the tier-switch marker, and pro
+      // thinking opened THREE separate thinking blocks. Now they fuse into ONE.
+      const flashStream = mkSseStream([
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"flash thinking"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"<<<NEEDS_PRO>>>"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ])
+      const proStream = mkSseStream([
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"pro thinking"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"PRO ANSWER"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ])
+      queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+      queueResponse(proStream, { headers: { 'content-type': 'text/event-stream' } })
+
+      const d = new EscalateDispatcher({ config: makeConfig(), fetchImpl: fetchMock as never })
+      const out = await d.dispatch({ messages: [], stream: true }, true, {})
+      const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+
+      // Exactly ONE thinking content_block_start reaches the client.
+      const thinkingStarts = (acc.match(/"type":"content_block_start","index":\d+,"content_block":\{"type":"thinking"/g) || []).length
+      expect(thinkingStarts).toBe(1)
+
+      // Every thinking_delta shares that same (single) index.
+      const thinkingIdxs = [...acc.matchAll(/"type":"content_block_delta","index":(\d+),"delta":\{"type":"thinking_delta"/g)].map((m) => m[1])
+      expect(thinkingIdxs.length).toBeGreaterThan(0)
+      expect(new Set(thinkingIdxs).size).toBe(1)
+
+      // All three reasoning fragments live inside the fused block.
+      const { thinking, content } = parseSse(acc)
+      expect(thinking).toContain('flash thinking')
+      expect(thinking).toContain('now on pro')
+      expect(thinking).toContain('pro thinking')
+      expect(content).toBe('PRO ANSWER')
+    })
+
+    it('emits exactly one message_start and no orphan event: lines (real upstream shape)', async () => {
+      // Real upstream streams include message_start/message_delta/message_stop
+      // and pair every event: with a data: line. Regression (test4.log): pro's
+      // message_start used to leak, and thinking-stop/text/thinking-start
+      // event: lines used to appear orphaned (no data:) when their data: was
+      // buffered or swallowed for fusion.
+      const flashStream = mkSseStream([
+        'event: message_start\ndata: {"type":"message_start","message":{"type":"message","model":"flash","usage":{"input_tokens":1,"output_tokens":0},"role":"assistant","id":"f1","content":[]}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"flash thinking"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"<<<NEEDS_PRO>>>"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ])
+      const proStream = mkSseStream([
+        'event: message_start\ndata: {"type":"message_start","message":{"type":"message","model":"pro","usage":{"input_tokens":1,"output_tokens":0},"role":"assistant","id":"p1","content":[]}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"pro thinking"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"PRO ANSWER"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ])
+      queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+      queueResponse(proStream, { headers: { 'content-type': 'text/event-stream' } })
+
+      const d = new EscalateDispatcher({ config: makeConfig(), fetchImpl: fetchMock as never })
+      const out = await d.dispatch({ messages: [], stream: true }, true, {})
+      const acc = await drainStream(out.body as ReadableStream<Uint8Array>)
+
+      // Exactly ONE message_start (flash's); pro's message_start is swallowed.
+      const messageStarts = (acc.match(/"type":"message_start"/g) || []).length
+      expect(messageStarts).toBe(1)
+
+      // No orphan event: lines — every content_block_* event: is immediately
+      // followed by a data: line.
+      const sseLines = acc.split('\n')
+      let orphanCount = 0
+      for (let i = 0; i < sseLines.length; i++) {
+        if (/^event: content_block_(start|delta|stop)$/.test(sseLines[i])) {
+          if (i + 1 >= sseLines.length || !sseLines[i + 1].startsWith('data: ')) {
+            orphanCount++
+          }
+        }
+      }
+      expect(orphanCount).toBe(0)
+
+      // Still a single fused thinking block with all three fragments.
+      const thinkingStarts = (acc.match(/"type":"content_block_start","index":\d+,"content_block":\{"type":"thinking"/g) || []).length
+      expect(thinkingStarts).toBe(1)
+      const { thinking } = parseSse(acc)
+      expect(thinking).toContain('flash thinking')
+      expect(thinking).toContain('now on pro')
+      expect(thinking).toContain('pro thinking')
+    })
+
     it('carries the marker reason into the separator text', async () => {
       const flashStream = mkSseStream([
         'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
@@ -495,6 +603,69 @@ describe('EscalateDispatcher', () => {
       // System is top-level Anthropic field
       expect(sentBody.system).toContain('You are helpful.')
       expect(sentBody.system).toContain('Tier escalation instruction')
+    })
+
+    it('self-report mode: strips tier-switch markers from replayed assistant history', async () => {
+      // Regression: when a client replays a prior assistant turn, the thinking
+      // block may carry the proxy's `--- [proxy: ...] ---` annotation. It must
+      // vanish before the body reaches the upstream, otherwise the model sees
+      // it echoed and mimics the marker in its own output.
+      queueResponse('answer')
+      const history: AnthropicMessage[] = [
+        {
+          role: 'assistant',
+          content: [{
+            type: 'thinking',
+            thinking: `--- [proxy: now on pro (was flash; ambiguous)] ---\nreal reasoning`,
+          }],
+        },
+        { role: 'user', content: 'follow up' },
+      ]
+
+      const d = new EscalateDispatcher({ config: makeConfig(), fetchImpl: fetchMock as never })
+      await d.dispatch({ messages: history }, false, {})
+
+      const sent = JSON.parse(captured[0].init.body!)
+      const thinking = sent.messages[0].content.find((b: AnthropicContentBlock) => b.type === 'thinking').thinking
+      expect(thinking).not.toContain('[proxy')
+      expect(thinking).toContain('real reasoning')
+    })
+
+    it('history stripping is mode-specific: each mode strips only its own markers', async () => {
+      // The two modes inject disjoint markers, so each strips only its own.
+      // self-report must NOT strip <proxy-advisor-consult>; advisor must NOT
+      // strip `--- [proxy: ...] ---`.
+      const TAG = ADVISOR_CONSULT_TAG
+      const history: AnthropicMessage[] = [
+        {
+          role: 'assistant',
+          content: [{
+            type: 'thinking',
+            thinking:
+              `--- [proxy: now on pro (was flash)] ---\n` +
+              `<${TAG} question="q">pro leak</${TAG}> real reasoning`,
+          }],
+        },
+        { role: 'user', content: 'follow up' },
+      ]
+
+      // self-report: tier-switch line stripped, advisor tag LEFT INTACT.
+      queueResponse('answer')
+      const dSelf = new EscalateDispatcher({ config: makeConfig(), fetchImpl: fetchMock as never })
+      await dSelf.dispatch({ messages: history }, false, {})
+      const thinkingSelf = JSON.parse(captured[0].init.body!).messages[0].content
+        .find((b: AnthropicContentBlock) => b.type === 'thinking').thinking
+      expect(thinkingSelf).not.toContain('[proxy')
+      expect(thinkingSelf).toContain(TAG)
+
+      // advisor: advisor tag stripped, tier-switch line LEFT INTACT.
+      queueResponse('answer')
+      const dAdvisor = new EscalateDispatcher({ config: makeConfig({ mode: 'advisor' }), fetchImpl: fetchMock as never })
+      await dAdvisor.dispatch({ messages: history }, false, {})
+      const thinkingAdvisor = JSON.parse(captured[captured.length - 1].init.body!).messages[0].content
+        .find((b: AnthropicContentBlock) => b.type === 'thinking').thinking
+      expect(thinkingAdvisor).not.toContain(TAG)
+      expect(thinkingAdvisor).toContain('[proxy:')
     })
 
     it('injects the pro-side contract on the pro retry (teaches downgrade)', async () => {
@@ -1988,7 +2159,7 @@ describe('EscalateDispatcher', () => {
   // --------------------------------------------------------------------
   it('strips advisor sentinel markers replayed in client history before the upstream call', async () => {
     queueResponse(anThrowResponse('ok'))
-    const d = new EscalateDispatcher({ config: makeConfig(), fetchImpl: fetchMock as never })
+    const d = new EscalateDispatcher({ config: makeConfig({ mode: 'advisor' }), fetchImpl: fetchMock as never })
     await d.dispatch({
       messages: [
         {
@@ -2056,5 +2227,92 @@ describe('stripAdvisorMarkersFromThinking', () => {
       content: [{ type: 'thinking', thinking: 'just normal reasoning' }],
     }]
     expect(stripAdvisorMarkersFromThinking(msgs)[0]).toBe(msgs[0])
+  })
+})
+
+// ----------------------------------------------------------------------
+// stripProxySwitchMarkersFromThinking / stripProxySwitchMarkersFromText
+//   — strips self-report tier-switch (`--- [proxy: ...] ---`) and proxy-error
+//   (`[proxy error: ...]`) markers replayed back in assistant history so the
+//   model never sees and mimics them. Mirrors the advisor stripping above.
+// ----------------------------------------------------------------------
+describe('stripProxySwitchMarkersFromText', () => {
+  it('removes an injected tier-switch marker, keeps surrounding reasoning', () => {
+    const text = `Wait, let me think.\n\n--- [proxy: now on pro (was flash; ambiguous request)] ---\n\nThe answer is...`
+    const out = stripProxySwitchMarkersFromText(text)
+    expect(out).not.toContain('[proxy:')
+    expect(out).toContain('Wait, let me think.')
+    expect(out).toContain('The answer is...')
+  })
+
+  it('removes a MIMICKED marker the model emitted (real-traffic shape)', () => {
+    // Exactly the line observed in production: the model copied the marker
+    // format after seeing it in replayed history.
+    const text = `Let me escalate.\n\n--- [proxy: now on pro (was flash; user explicitly requested pro model to answer the question)] ---\n\nCounting letters...`
+    const out = stripProxySwitchMarkersFromText(text)
+    expect(out).not.toContain('[proxy:')
+    expect(out).toContain('Let me escalate.')
+    expect(out).toContain('Counting letters...')
+  })
+
+  it('removes a bare tier-switch marker (no reason)', () => {
+    expect(stripProxySwitchMarkersFromText('a\n\n--- [proxy: now on flash (was pro)] ---\n\nb')).toBe('a\n\n\n\nb')
+  })
+
+  it('removes proxy-error markers', () => {
+    const text = `Result: [proxy error: upstream returned 502: bad gateway] done`
+    expect(stripProxySwitchMarkersFromText(text)).toBe('Result:  done')
+  })
+
+  it('removes multiple markers in one pass', () => {
+    const text = `--- [proxy: now on pro (was flash)] --- mid [proxy error: upstream returned 500] end`
+    const out = stripProxySwitchMarkersFromText(text)
+    expect(out).not.toContain('[proxy')
+    expect(out).toContain('mid')
+    expect(out).toContain('end')
+  })
+
+  it('leaves normal text (no marker) unchanged', () => {
+    expect(stripProxySwitchMarkersFromText('just normal reasoning')).toBe('just normal reasoning')
+  })
+})
+
+describe('stripProxySwitchMarkersFromThinking', () => {
+  it('strips a tier-switch marker from an assistant thinking block', () => {
+    const msgs: AnthropicMessage[] = [{
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'before\n\n--- [proxy: now on pro (was flash; reason)] ---\n\nafter' }],
+    }]
+    const out = stripProxySwitchMarkersFromThinking(msgs)
+    const t = (out[0].content as AnthropicContentBlock[])[0].thinking!
+    expect(t).not.toContain('[proxy')
+    expect(t).toContain('before')
+    expect(t).toContain('after')
+  })
+
+  it('strips a proxy-error marker from an assistant TEXT block', () => {
+    const msgs: AnthropicMessage[] = [{
+      role: 'assistant',
+      content: [{ type: 'text', text: '[proxy error: upstream returned 503] fallback answer' }],
+    }]
+    const out = stripProxySwitchMarkersFromThinking(msgs)
+    const t = (out[0].content as AnthropicContentBlock[])[0].text!
+    expect(t).not.toContain('[proxy')
+    expect(t).toContain('fallback answer')
+  })
+
+  it('leaves clean blocks and non-assistant messages untouched (same refs)', () => {
+    const userMsg: AnthropicMessage = { role: 'user', content: 'hi' }
+    const cleanAssistant: AnthropicMessage = { role: 'assistant', content: [{ type: 'thinking', thinking: 'clean' }] }
+    const out = stripProxySwitchMarkersFromThinking([userMsg, cleanAssistant])
+    expect(out[0]).toBe(userMsg)
+    expect(out[1]).toBe(cleanAssistant)
+  })
+
+  it('does not mutate the input messages', () => {
+    const original = 'x\n\n--- [proxy: now on pro (was flash)] ---\n\ny'
+    const msgs: AnthropicMessage[] = [{ role: 'assistant', content: [{ type: 'thinking', thinking: original }] }]
+    stripProxySwitchMarkersFromThinking(msgs)
+    expect((msgs[0].content as AnthropicContentBlock[])[0].thinking).toBe(original)
   })
 })

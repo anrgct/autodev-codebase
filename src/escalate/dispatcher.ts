@@ -50,6 +50,7 @@ import {
   buildAdvisorBeginEvent as buildProtoAdvisorBegin,
   buildAdvisorEndEvent as buildProtoAdvisorEnd,
   buildTierSwitchEvent as buildProtoTierSwitch,
+  buildTierSwitchDelta as buildProtoTierSwitchDelta,
   buildProxyErrorEvent as buildProtoProxyError,
   buildMessageStartEvent as buildProtoMessageStart,
   parseNonStreamResponse,
@@ -60,6 +61,7 @@ import {
   buildAssistantToolUseMessage,
   ensureAssistantThinkingBlocks,
   stripAdvisorMarkersFromThinking,
+  stripProxySwitchMarkersFromThinking,
   buildUserTextMessage,
   buildAssistantTextMessage,
   ContentBlockIndexRewriter,
@@ -651,7 +653,7 @@ async function pumpReaderToController(
 /**
  * Rewrite the index in a content_block event line using the rewriter.
  */
-function rewriteIndexInLine(line: SseLine, rewriter: ContentBlockIndexRewriter): Uint8Array {
+function rewriteIndexInLine(line: SseLine, rewriter: ContentBlockIndexRewriter, forceIndex?: number): Uint8Array {
   // The line bytes are the raw text. We need to rewrite the `index` field
   // in the data payload. For Anthropic SSE, the data is on the `data:` line.
   // The previous lines (event:) and subsequent blank lines are not modified.
@@ -663,8 +665,11 @@ function rewriteIndexInLine(line: SseLine, rewriter: ContentBlockIndexRewriter):
   if (event.type !== 'content_block_start' && event.type !== 'content_block_delta' && event.type !== 'content_block_stop') {
     return line.bytes
   }
-  const isBlockStart = event.type === 'content_block_start'
-  const newIndex = rewriter.rewriteBlockIndex(event.index, isBlockStart)
+  // When forceIndex is set (thinking-block fusion), pin the index instead of
+  // going through the rewriter's per-sub-stream mapping.
+  const newIndex = forceIndex !== undefined
+    ? forceIndex
+    : rewriter.rewriteBlockIndex(event.index, event.type === 'content_block_start')
   const newPayload = JSON.stringify({ ...event, index: newIndex })
   return Buffer.from(`data: ${newPayload}\n`, 'utf-8')
 }
@@ -846,10 +851,17 @@ export class EscalateDispatcher {
     if (Array.isArray(safeBody['messages'])) {
       const msgs = safeBody['messages'] as AnthropicMessage[]
       // First ensure every assistant message carries a thinking block
-      // (DeepSeek rejects history lacking reasoning_content), then strip any
-      // advisor sentinel blocks a client replayed back so models never see the
-      // fabricated consultation in their own reasoning history.
-      safeBody['messages'] = stripAdvisorMarkersFromThinking(ensureAssistantThinkingBlocks(msgs))
+      // (DeepSeek rejects history lacking reasoning_content).
+      const normalized = ensureAssistantThinkingBlocks(msgs)
+      // Then strip the proxy-internal markers THIS mode injects, so the model
+      // never sees them echoed back in replayed history and starts mimicking
+      // them. The two modes produce disjoint markers, so each strips only its
+      // own — self-report emits `--- [proxy: ...] ---` tier-switch /
+      // `[proxy error: ...]` lines; advisor emits `<proxy-advisor-consult>`
+      // tags. Stripping the wrong set would be a no-op but semantically wrong.
+      safeBody['messages'] = this.config.mode === 'advisor'
+        ? stripAdvisorMarkersFromThinking(normalized)
+        : stripProxySwitchMarkersFromThinking(normalized)
     }
     if (typeof safeBody['max_tokens'] !== 'number') {
       safeBody['max_tokens'] = this.config.maxTokens
@@ -1365,8 +1377,13 @@ export class EscalateDispatcher {
     const passthrough = new ReadableStream<Uint8Array>({
       async start(controller) {
         try {
-          // ---- Flash peek: forward thinking immediately, inspect text. ----
-          const flashResult = await dispatcher.peekTierStream(controller, flashReader, 'pro', rewriter)
+          // ---- Flash peek: forward thinking, inspect text for NEEDS_PRO. ----
+          // swallowThinkingStop: if flash escalates, keep its thinking block open
+          // so pro's thinking can be fused into the SAME client block (the
+          // marker is injected as a delta, not a separate thinking block).
+          const flashResult = await dispatcher.peekTierStream(controller, flashReader, 'pro', rewriter, {
+            swallowThinkingStop: true,
+          })
           if (flashResult.outcome === 'done') {
             controller.close()
             return
@@ -1376,8 +1393,6 @@ export class EscalateDispatcher {
           const msgs = extractMessages(rawBody)
           if (msgs) dispatcher.stickyStore?.storeUpgrade(msgs)
           dispatcher.logger.info?.(`[escalate] <<<NEEDS_PRO>>> detected in stream — switching to pro`)
-
-          controller.enqueue(buildProtoTierSwitch('flash', 'pro', flashResult.reason, dispatcher.config.proModel, rewriter))
 
           const proBody = dispatcher.buildProBody(rawBody)
           const proResp = await dispatcher.callUpstream(proBody, clientHeaders, localSignal)
@@ -1391,7 +1406,27 @@ export class EscalateDispatcher {
           // ---- Pro peek: forward thinking, watch for NEEDS_FLASH downgrade. ----
           const proReader = proResp.body.getReader()
           currentReader = proReader
-          const proResult = await dispatcher.peekTierStream(controller, proReader, 'flash', rewriter)
+          const fuseIndex = flashResult.lastThinkingIndex
+          let proResult: { outcome: 'done' } | { outcome: 'switched'; reason?: string }
+          if (fuseIndex !== undefined) {
+            // Fuse: inject the tier-switch marker as a delta on the still-open
+            // flash thinking block, then continue pro's thinking on the same
+            // index (swallow pro's content_block_start so no SECOND thinking
+            // block opens). Result: ONE thinking block containing
+            // flash-reasoning + marker + pro-reasoning.
+            controller.enqueue(buildProtoTierSwitchDelta('flash', 'pro', flashResult.reason, fuseIndex))
+            proResult = await dispatcher.peekTierStream(controller, proReader, 'flash', rewriter, {
+              swallowThinkingStart: true,
+              forceThinkingIndex: fuseIndex,
+              swallowMessageStart: true,
+            })
+          } else {
+            // Flash had no thinking block — fall back to a standalone marker.
+            controller.enqueue(buildProtoTierSwitch('flash', 'pro', flashResult.reason, dispatcher.config.proModel, rewriter))
+            proResult = await dispatcher.peekTierStream(controller, proReader, 'flash', rewriter, {
+              swallowMessageStart: true,
+            })
+          }
           if (proResult.outcome === 'done') {
             currentReader = null
             controller.close()
@@ -1468,14 +1503,59 @@ export class EscalateDispatcher {
     controller: ReadableStreamDefaultController<Uint8Array>,
     reader: ReadableStreamDefaultReader<Uint8Array>,
     expectedDirection: 'pro' | 'flash',
-    rewriter: ContentBlockIndexRewriter
-  ): Promise<{ outcome: 'done' } | { outcome: 'switched'; reason?: string }> {
+    rewriter: ContentBlockIndexRewriter,
+    options?: {
+      /** Swallow the thinking block's content_block_stop to keep it open for fusion. Buffered and flushed only if this peek ends in 'done'. */
+      swallowThinkingStop?: boolean
+      /** Swallow the thinking block's content_block_start (fuse into an already-open block). */
+      swallowThinkingStart?: boolean
+      /** Pin all thinking events (start/delta/stop) to this index (fusion). */
+      forceThinkingIndex?: number
+      /** Swallow message_start entirely (intermediate sub-streams — only the first sub-stream's message_start should reach the client). */
+      swallowMessageStart?: boolean
+    },
+  ): Promise<{ outcome: 'done' } | { outcome: 'switched'; reason?: string; lastThinkingIndex?: number }> {
+    const swallowThinkingStop = options?.swallowThinkingStop ?? false
+    const swallowThinkingStart = options?.swallowThinkingStart ?? false
+    const forceThinkingIndex = options?.forceThinkingIndex
+    const swallowMessageStart = options?.swallowMessageStart ?? false
     rewriter.beginSubStream()
     const sseBuf = new SseLineBuffer()
     let textBlockAcc = ''          // Accumulated text_delta.text for marker detection
     let textBlockBufferedBytes: Uint8Array | null = null  // Buffered bytes for the current text block
     let bufferingTextBlock = false // True when we're inside a text block (start seen, not yet stopped)
     let mode: 'peeking' | 'passthrough' = 'peeking'
+    // --- thinking-block fusion state ---
+    // When fusing flash + pro thinking into ONE client block, flash's thinking
+    // stop is swallowed (block left open), the marker is injected as a delta,
+    // then pro's thinking start is swallowed and its deltas are pinned to the
+    // same index. See `dispatchStream` flash→pro branch.
+    let inThinkingBlock = false                 // currently inside a thinking content block
+    let lastThinkingIndex: number | undefined   // rewritten index of the most recent thinking block
+    let pendingThinkingStopBytes: Uint8Array | null = null  // buffered thinking stop (flushed on 'done')
+    // --- pending event: line (event:/data: pairing) ---
+    // A content_block_* `event:` line is deferred until its `data:` line
+    // arrives, then disposed into the SAME bucket as the data: line. This
+    // prevents orphan `event:` lines from leaking when the data: is buffered
+    // (text block, swallowed thinking stop) or dropped (swallowed thinking
+    // start). Mirrors `peekAdvisorStream`'s pendingEventLine mechanism.
+    let pendingEventLine: SseLine | null = null
+
+    /**
+     * Dispose of the deferred event: line into the same bucket as its data:.
+     */
+    const flushPendingEventTo = (target: 'client' | 'text' | 'thinkingStop' | 'drop') => {
+      if (pendingEventLine === null) return
+      if (target === 'client') {
+        controller.enqueue(rewriteIndexInLine(pendingEventLine, rewriter))
+      } else if (target === 'text') {
+        textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(pendingEventLine, rewriter))
+      } else if (target === 'thinkingStop') {
+        pendingThinkingStopBytes = concatBytes(pendingThinkingStopBytes, rewriteIndexInLine(pendingEventLine, rewriter))
+      }
+      // 'drop': discard entirely
+      pendingEventLine = null
+    }
 
     /**
      * Flush the buffered text block to the controller, rewriting indices.
@@ -1492,6 +1572,11 @@ export class EscalateDispatcher {
     while (true) {
       const { value, done } = await reader.read()
       if (done) {
+        // Flush a buffered thinking stop (fusion mode that didn't escalate).
+        if (pendingThinkingStopBytes !== null) {
+          controller.enqueue(pendingThinkingStopBytes)
+          pendingThinkingStopBytes = null
+        }
         flushTextBlock()
         return { outcome: 'done' }
       }
@@ -1516,8 +1601,30 @@ export class EscalateDispatcher {
       for (let li = 0; li < lines.length; li++) {
         const line = lines[li]
 
-        // Non-data lines — forward thinking events, buffer text events.
+        // Non-data lines.
         if (!line.isData) {
+          // content_block_* event: lines — defer until the data: line arrives so
+          // event:/data: stay paired (no orphan event: when the data: is later
+          // buffered or swallowed). Only defer when a data: line actually
+          // follows; otherwise drop (orphan).
+          if (line.isEvent && (
+            line.eventType === 'content_block_start' ||
+            line.eventType === 'content_block_delta' ||
+            line.eventType === 'content_block_stop'
+          )) {
+            const nextLine = li + 1 < lines.length ? lines[li + 1] : null
+            if (nextLine && nextLine.isData) {
+              pendingEventLine = line
+            }
+            // else: orphan event: with no data: — drop silently.
+            continue
+          }
+          // message_start event: line — swallow for intermediate sub-streams.
+          if (swallowMessageStart && line.isEvent && line.eventType === 'message_start') {
+            continue
+          }
+          // Other non-data lines (blank separators, ping/message_delta/message_stop
+          // event: lines) — forward, or buffer if inside a text block.
           if (bufferingTextBlock) {
             textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, line.bytes)
           } else {
@@ -1546,13 +1653,17 @@ export class EscalateDispatcher {
           if (bufferingTextBlock) {
             flushTextBlock()
           }
-          controller.enqueue(rewriteIndexInLine(line, rewriter))
+          flushPendingEventTo('client')
+          // Fusion: pin the index so flash/pro thinking share one client block.
+          const thinkForceIdx = inThinkingBlock && forceThinkingIndex !== undefined ? forceThinkingIndex : undefined
+          controller.enqueue(rewriteIndexInLine(line, rewriter, thinkForceIdx))
           continue
         }
 
         // --- text_delta: buffer for marker detection ---
         const txt = isTextDelta(line)
         if (txt !== undefined) {
+          flushPendingEventTo('text')
           textBlockAcc += txt
           textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(line, rewriter))
 
@@ -1561,7 +1672,9 @@ export class EscalateDispatcher {
               (decision === 'matched-flash' && expectedDirection === 'flash')) {
             const det = detectEscalationMarker(textBlockAcc)
             try { await reader.cancel() } catch { /* noop */ }
-            return { outcome: 'switched', reason: det.reason }
+            // Drop pendingThinkingStopBytes — the thinking block stays open so
+            // the flash→pro fusion can continue it on the same index.
+            return { outcome: 'switched', reason: det.reason, lastThinkingIndex }
           }
           if (decision === 'no-marker') {
             // Definitively no marker — flush the text block and switch to passthrough.
@@ -1585,25 +1698,45 @@ export class EscalateDispatcher {
         // --- content_block_start: track whether we're in a text block ---
         if (event.type === 'content_block_start') {
           if (event.content_block.type === 'thinking') {
-            // Thinking block — forward immediately.
+            // Thinking block.
             if (bufferingTextBlock) {
               flushTextBlock()
             }
-            controller.enqueue(rewriteIndexInLine(line, rewriter))
-          } else if (event.content_block.type === 'text') {
-            // Text block — start buffering.
-            if (bufferingTextBlock) {
-              // Unexpected: two consecutive text blocks. Flush first.
-              flushTextBlock()
+            inThinkingBlock = true
+            if (swallowThinkingStart) {
+              // Fusion: the block is already open from the previous sub-stream —
+              // drop both event: and data: (don't emit a new content_block_start).
+              flushPendingEventTo('drop')
+              lastThinkingIndex = forceThinkingIndex
+            } else {
+              // Allocate the client index ONCE. (Calling rewriteIndexInLine
+              // here would allocate a second time and desync lastThinkingIndex.)
+              flushPendingEventTo('client')
+              const newIndex = rewriter.rewriteBlockIndex(event.index, true)
+              lastThinkingIndex = newIndex
+              const newPayload = JSON.stringify({ ...event, index: newIndex })
+              controller.enqueue(Buffer.from(`data: ${newPayload}\n`, 'utf-8'))
             }
-            bufferingTextBlock = true
-            textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(line, rewriter))
           } else {
-            // tool_use or other — forward.
-            if (bufferingTextBlock) {
+            inThinkingBlock = false
+            if (event.content_block.type === 'text') {
+              // Text block — start buffering.
+              if (bufferingTextBlock) {
+                // Unexpected: two consecutive text blocks. Flush first.
+                flushTextBlock()
+              }
+              flushPendingEventTo('text')
+              bufferingTextBlock = true
               textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(line, rewriter))
             } else {
-              controller.enqueue(rewriteIndexInLine(line, rewriter))
+              // tool_use or other — forward.
+              if (bufferingTextBlock) {
+                flushPendingEventTo('text')
+                textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(line, rewriter))
+              } else {
+                flushPendingEventTo('client')
+                controller.enqueue(rewriteIndexInLine(line, rewriter))
+              }
             }
           }
           continue
@@ -1616,10 +1749,26 @@ export class EscalateDispatcher {
             // but haven't flushed (no marker detected yet). Keep buffering
             // the stop event as well — it will be flushed when no-marker
             // is decided, OR discarded on marker match.
+            flushPendingEventTo('text')
             textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(line, rewriter))
             bufferingTextBlock = false
+          } else if (inThinkingBlock) {
+            // End of a thinking block.
+            inThinkingBlock = false
+            const thinkForceIdx = forceThinkingIndex !== undefined ? forceThinkingIndex : undefined
+            if (swallowThinkingStop) {
+              // Fusion: keep the block open — buffer event:+data: together;
+              // flush only if this peek ends in 'done' (no escalation). On
+              // 'switched' it is discarded so the fused block continues.
+              flushPendingEventTo('thinkingStop')
+              pendingThinkingStopBytes = concatBytes(pendingThinkingStopBytes, rewriteIndexInLine(line, rewriter, thinkForceIdx))
+            } else {
+              flushPendingEventTo('client')
+              controller.enqueue(rewriteIndexInLine(line, rewriter, thinkForceIdx))
+            }
           } else {
-            // Thinking block or other non-text block — forward immediately.
+            // Other non-text block — forward immediately.
+            flushPendingEventTo('client')
             controller.enqueue(rewriteIndexInLine(line, rewriter))
           }
           continue
@@ -1644,9 +1793,11 @@ export class EscalateDispatcher {
           continue
         }
 
-        // --- message_start: forward ---
+        // --- message_start: forward (or swallow for intermediate sub-streams) ---
         if (event.type === 'message_start') {
-          controller.enqueue(rewriteIndexInLine(line, rewriter))
+          if (!swallowMessageStart) {
+            controller.enqueue(rewriteIndexInLine(line, rewriter))
+          }
           continue
         }
 

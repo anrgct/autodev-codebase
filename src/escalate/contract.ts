@@ -253,8 +253,12 @@ export const proFinishToolDefinition: AnthropicTool = {
  * Strategy:
  *   1. If the `system` field already contains the contract sentinel, return
  *      the body unchanged (idempotency).
- *   2. Otherwise, append the contract to an existing `system` string, or
- *      set `system` to the contract if none exists.
+ *   2. Otherwise, merge the contract into `system`, preserving its shape:
+ *      - string system: append `\n\n<contract>`
+ *      - array system (content blocks with optional `cache_control`): append
+ *        a NEW text block, leaving the client's blocks — and their
+ *        `cache_control` breakpoints — intact so prompt caching still hits.
+ *      - no system: set `system` to the contract string.
  *   3. Force the `model` field to the target model so the contract is
  *      consistent with the request.
  *
@@ -263,6 +267,23 @@ export const proFinishToolDefinition: AnthropicTool = {
  * The body type is generic with structural typing so callers can pass
  * either `AnthropicClientRequestBody` or `ResolvedUpstreamBody`.
  */
+/**
+ * True if the `system` field already carries the sentinel. Handles both
+ * Anthropic system shapes — a plain string and an array of content blocks
+ * (`[{type:'text', text, cache_control?}]`).
+ */
+function systemHasSentinel(system: unknown, sentinel: string): boolean {
+  if (typeof system === 'string') return system.includes(sentinel)
+  if (Array.isArray(system)) {
+    return system.some((b) => {
+      if (!b || typeof b !== 'object') return false
+      const text = (b as { text?: unknown }).text
+      return typeof text === 'string' && text.includes(sentinel)
+    })
+  }
+  return false
+}
+
 export function injectContract<T extends { system?: string | unknown; model?: string; [k: string]: unknown }>(
   body: T,
   targetModelId: string,
@@ -270,14 +291,28 @@ export function injectContract<T extends { system?: string | unknown; model?: st
 ): T {
   const contract = escalationContract(targetModelId, proModelId)
   // Idempotency: don't double-inject if the system field already has the sentinel.
-  if (typeof body.system === 'string' && body.system.includes(CONTRACT_SENTINEL)) {
+  if (systemHasSentinel(body.system, CONTRACT_SENTINEL)) {
     return body
   }
 
-  const existingSystem = typeof body.system === 'string' ? body.system : ''
-  const newSystem = existingSystem
-    ? `${existingSystem}\n\n${contract}`
-    : contract
+  // Anthropic's top-level `system` may be either a plain string OR an array
+  // of content blocks (`[{type:'text', text, cache_control?}]`). Clients such
+  // as Zed / Cline use the array form to attach `cache_control` for prompt
+  // caching. We MUST preserve that structure instead of collapsing it:
+  //   - string -> append `\n\n<contract>`
+  //   - array  -> append a NEW text block (existing cache_control is left
+  //               untouched on its original block, so the cached prefix stays
+  //               valid and only the contract tail is recomputed)
+  //   - other  -> set system to the contract string
+  const sys = body.system
+  let newSystem: string | unknown[]
+  if (typeof sys === 'string') {
+    newSystem = sys ? `${sys}\n\n${contract}` : contract
+  } else if (Array.isArray(sys)) {
+    newSystem = [...sys, { type: 'text', text: contract }]
+  } else {
+    newSystem = contract
+  }
 
   return { ...body, system: newSystem, model: targetModelId }
 }

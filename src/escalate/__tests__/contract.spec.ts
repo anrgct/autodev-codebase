@@ -122,6 +122,64 @@ describe('injectContract()', () => {
     injectContract(original, FLASH, PRO)
     expect(JSON.stringify(original)).toBe(snapshot)
   })
+
+  it('appends the contract as a NEW text block when system is an array of content blocks', () => {
+    // Clients like Zed / Cline send `system` as an array of content blocks so
+    // they can attach `cache_control` for prompt caching. The injector must
+    // preserve that structure (and the cache_control), not collapse it to a
+    // string and clobber the client's system prompt.
+    const out = injectContract(
+      {
+        model: 'auto',
+        system: [
+          { type: 'text', text: 'You are the Zed coding agent.', cache_control: { type: 'ephemeral', ttl: '1h' } },
+        ],
+        messages: [],
+      } as Record<string, unknown>,
+      FLASH, PRO,
+    )
+
+    expect(Array.isArray(out['system'])).toBe(true)
+    const blocks = out['system'] as Array<Record<string, unknown>>
+    // Original block preserved verbatim (incl. cache_control).
+    expect(blocks[0]['type']).toBe('text')
+    expect(blocks[0]['text']).toBe('You are the Zed coding agent.')
+    expect(blocks[0]['cache_control']).toEqual({ type: 'ephemeral', ttl: '1h' })
+    // Contract appended as a new text block.
+    expect(blocks[1]['type']).toBe('text')
+    expect(blocks[1]['text'] as string).toContain('Tier escalation instruction')
+    // The client's prompt text was NOT folded into the contract block.
+    expect(blocks[1]['text'] as string).not.toContain('You are the Zed coding agent.')
+  })
+
+  it('is idempotent for array-form system (does not double-inject)', () => {
+    const once = injectContract(
+      {
+        system: [{ type: 'text', text: 'Hi' }],
+        messages: [],
+      } as Record<string, unknown>,
+      FLASH, PRO,
+    )
+    const twice = injectContract(once, FLASH, PRO)
+    const blocks = twice['system'] as Array<Record<string, unknown>>
+    // Still only one original + one contract block.
+    expect(blocks.length).toBe(2)
+    const contractCount = blocks.filter(
+      (b) => typeof b['text'] === 'string' && (b['text'] as string).includes('Tier escalation instruction'),
+    ).length
+    expect(contractCount).toBe(1)
+  })
+
+  it('does not mutate the input for array-form system', () => {
+    const original: Record<string, unknown> = {
+      model: 'auto',
+      system: [{ type: 'text', text: 'Hi', cache_control: { type: 'ephemeral' } }],
+      messages: [],
+    }
+    const snapshot = JSON.stringify(original)
+    injectContract(original, FLASH, PRO)
+    expect(JSON.stringify(original)).toBe(snapshot)
+  })
 })
 
 describe('advisorToolDefinition', () => {

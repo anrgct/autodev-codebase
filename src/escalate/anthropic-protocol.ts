@@ -445,6 +445,78 @@ export function stripAdvisorMarkersFromThinking(messages: AnthropicMessage[]): A
   })
 }
 
+// ---------------------------------------------------------------------------
+// Self-report tier-switch / proxy-error think-panel markers
+// ---------------------------------------------------------------------------
+// Plain-text markers the proxy injects into the think/text panels during the
+// self-report tier-switch flow (e.g. `--- [proxy: now on pro (was flash)] ---`)
+// and the proxy-error fallback (`[proxy error: upstream returned 502: ...]`).
+//
+// Like the advisor consult tags above, these are for the USER's eyes only.
+// They MUST be stripped from assistant history before every upstream call
+// (`stripProxySwitchMarkersFromThinking`, run in `callUpstream` alongside
+// `stripAdvisorMarkersFromThinking`), because once a client replays an earlier
+// assistant turn — thinking included — the model sees the fabricated line in
+// its own "reasoning" and starts MIMICKING it (observed in real traffic: the
+// model emitted its own `--- [proxy: now on pro ...] ---` mid-response),
+// polluting the transcript and confusing downstream tier detection.
+
+/** Shared prefix of every proxy-internal marker (`[proxy:` / `[proxy error:`). */
+export const PROXY_MARKER_PREFIX = '[proxy'
+
+/**
+ * Remove self-report tier-switch markers and proxy-error markers from a text
+ * string. Non-greedy; handles multiple markers. Covers both the exact forms
+ * the proxy injects and mimicked variants a model may emit.
+ */
+export function stripProxySwitchMarkersFromText(text: string): string {
+  if (!text) return text
+  // `--- [proxy: now on <to> (was <from>[; <reason>])] ---`
+  text = text.replace(/---\s*\[proxy:[\s\S]*?\]\s*---/g, '')
+  // `[proxy error: upstream returned <status>[: <msg>]]`
+  text = text.replace(/\[proxy error:[^\]]*\]/g, '')
+  return text
+}
+
+/**
+ * Walk messages and strip self-report tier-switch / proxy-error markers from
+ * every assistant thinking AND text block. Companion to
+ * `stripAdvisorMarkersFromThinking`; both run in `callUpstream` before the
+ * request leaves the proxy so the model never sees its own output padded with
+ * fabricated proxy annotations.
+ */
+export function stripProxySwitchMarkersFromThinking(messages: AnthropicMessage[]): AnthropicMessage[] {
+  return messages.map((m) => {
+    if (m.role !== 'assistant' || !Array.isArray(m.content)) return m
+    let changed = false
+    const content = m.content.map((b) => {
+      if (
+        b.type === 'thinking' &&
+        typeof b.thinking === 'string' &&
+        b.thinking.includes(PROXY_MARKER_PREFIX)
+      ) {
+        const stripped = stripProxySwitchMarkersFromText(b.thinking)
+        if (stripped !== b.thinking) {
+          changed = true
+          return { ...b, thinking: stripped }
+        }
+      } else if (
+        b.type === 'text' &&
+        typeof b.text === 'string' &&
+        b.text.includes(PROXY_MARKER_PREFIX)
+      ) {
+        const stripped = stripProxySwitchMarkersFromText(b.text)
+        if (stripped !== b.text) {
+          changed = true
+          return { ...b, text: stripped }
+        }
+      }
+      return b
+    })
+    return changed ? { ...m, content } : m
+  })
+}
+
 /**
  * Build a synthetic SSE event chunk for advisor begin — injected as a thinking
  * content block so it appears in the client's thinking panel.
@@ -482,6 +554,28 @@ export function buildTierSwitchEvent(from: 'flash' | 'pro', to: 'flash' | 'pro',
   const event2 = `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: thinkingText } })}\n\n`
   const event3 = `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: idx })}\n\n`
   return Buffer.from(event1 + event2 + event3, 'utf-8')
+}
+
+/**
+ * Delta-only variant of `buildTierSwitchEvent`: emits JUST a thinking_delta
+ * fused into an ALREADY-OPEN thinking block (no content_block_start/stop).
+ *
+ * Used when fusing flash + pro thinking into a single content block: flash's
+ * thinking block is left open (its stop swallowed), the marker is injected as
+ * a delta on the same index, then pro's thinking (start swallowed) continues
+ * on the same index. The client sees ONE thinking block containing
+ * flash-reasoning + tier-switch marker + pro-reasoning.
+ */
+export function buildTierSwitchDelta(
+  from: 'flash' | 'pro',
+  to: 'flash' | 'pro',
+  reason: string | undefined,
+  index: number,
+): Uint8Array {
+  const detail = reason ? `; ${reason}` : ''
+  const thinkingText = `\n\n--- [proxy: now on ${to} (was ${from}${detail})] ---\n\n`
+  const event = `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: thinkingText } })}\n\n`
+  return Buffer.from(event, 'utf-8')
 }
 
 /**
