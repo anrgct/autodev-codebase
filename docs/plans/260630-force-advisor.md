@@ -112,6 +112,7 @@ proxy 是 per-request stateless（`StickyStore` 仅 self-report 用，advisor �
 Anthropic `tool_result` 有标准 `is_error?: boolean`，但多数客户端返回 error 时只把错误写在 content 里。判定（满足任一即视为 error）：
 - `block.is_error === true`
 - `block.content` 为字符串且匹配 `/^\s*(error|err):\s/i` 或包含 `<error>` 标记
+- `block.content` 为字符串且以 `{` 开头、能 `JSON.parse`，且含非空 `error` 字符串字段或 `isError===true`（覆盖 MCP/search 工具的 JSON 包装错误，见 2026-07-27 修订）
 
 独立成 helper，便于调整阈值。记录为启发式、非精确。
 
@@ -330,6 +331,35 @@ flash 据此产生的复述写进它自己的 reasoning_content → 进客户端
 **改动：** `src/escalate/dispatcher.ts` 4 处 forced tool_result 构造点（与非流式/流式原生 advisor 的 2 处一并修正）。
 
 **验证：** escalate 全套 7 文件 / 190 测试通过，零回归。
+
+### 2026-07-27 — 修订: isToolResultError 增加 JSON-wrapped error 探测（修复 newapi 转化后 tool-error 不触发）
+
+**问题：** 经 newapi（OpenAI→Anthropic 转化）进来的请求，工具报错时不触发 `tool-error` 规则。例如 `search_files` 返回：
+
+```json
+{"total_count": 0, "error": "Search failed: rg: regex parse error: ..."}
+```
+
+`detectForcedAdvisor` 能识别到末尾是 user+tool_result，但 `isToolResultError` 三条启发式全 miss：
+
+| 启发式 | 结果 | 原因 |
+|--------|------|------|
+| `is_error === true` | ❌ | OpenAI tool 协议无 error 标记字段，newapi 转化不保留 `is_error` |
+| `/^(error\|err):/i` 开头 | ❌ | content 以 `{` 开头（JSON 包装） |
+| `<error>` 标签 | ❌ | 无 |
+
+**根因：** error 嵌在 JSON 对象的 `"error"` 字段里，而 `isToolResultError` 设计时只考虑纯文本错误（`Error:` 开头）与 Anthropic 原生 `is_error`，未覆盖 JSON 包装的工具返回——这恰是 MCP / search 类工具最常见的 error 格式。讽刺的是字符串里含 `error:` 子串（`rg: regex parse error:`），但正则有 `^` 锚定开头，命中不了。
+
+**修复：** `isToolResultError` 增加第三层探测——content 是字符串且以 `{` 开头时，尝试 `JSON.parse`，若含非空 `error` 字符串字段或 `isError===true` 则视为 error。
+
+**误报防护：**
+- 只在 `{` 开头时才 parse（避免对普通文本无谓 try/catch）；
+- 要求 `error` 是**非空字符串**（`{error_count:0}`、`{error:null}`、`{error:""}` 均不命中）；
+- 非法 JSON 静默忽略（不抛错）。
+
+**改动文件：** `src/escalate/dispatcher.ts`（`isToolResultError` 加 JSON 探测分支 + 注释升级为三层说明）；`src/escalate/__tests__/dispatcher.spec.ts`（新增 `isToolResultError (pure)` describe 块 14 个用例，含真实 newapi payload 回归 + 8 个误报守卫；新增 `detectForcedAdvisor` JSON-error 集成用例）。
+
+**验证：** type-check 零错误；反向验证（禁用 JSON 探测后 4 个 JSON-error 用例精准失败、8 个误报守卫不受影响）；escalate 全套 7 文件 / 206 测试通过，零回归。
 
 ## 总结
 

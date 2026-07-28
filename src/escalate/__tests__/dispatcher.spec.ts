@@ -28,7 +28,7 @@
  *  21. Pro body has only the dummy finish tool
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { EscalateDispatcher, detectForcedAdvisor, resolveForceAdvisorRules, isTriggerEnabled } from '../dispatcher'
+import { EscalateDispatcher, detectForcedAdvisor, resolveForceAdvisorRules, isTriggerEnabled, isToolResultError } from '../dispatcher'
 import type { ForcedAdvisorTrigger, ForcedAdvisorRuleName } from '../dispatcher'
 import { stripAdvisorMarkersFromThinking, ADVISOR_CONSULT_TAG } from '../anthropic-protocol'
 import type { AnthropicMessage, AnthropicContentBlock } from '../anthropic-protocol'
@@ -1448,6 +1448,75 @@ describe('EscalateDispatcher', () => {
   })
 
   // --------------------------------------------------------------------
+  // isToolResultError — heuristic error detection for tool_result blocks
+  // --------------------------------------------------------------------
+  describe('isToolResultError (pure)', () => {
+    // helper: build a tool_result block with string content
+    const tr = (content: unknown, is_error?: boolean): AnthropicContentBlock =>
+      ({ type: 'tool_result', tool_use_id: 't1', content, is_error }) as never
+
+    it('is_error === true', () => {
+      expect(isToolResultError(tr('boom', true))).toBe(true)
+    })
+
+    it('plain text starting with "Error:"', () => {
+      expect(isToolResultError(tr('Error: file not found'))).toBe(true)
+    })
+
+    it('plain text starting with "err:" (case-insensitive)', () => {
+      expect(isToolResultError(tr('err: something failed'))).toBe(true)
+    })
+
+    it('plain text containing <error> tag', () => {
+      expect(isToolResultError(tr('result: <error>nope</error>'))).toBe(true)
+    })
+
+    it('JSON-wrapped search tool error with non-empty error field (real newapi payload)', () => {
+      // Real payload from a search_files tool whose error is wrapped in JSON,
+      // converted OpenAI→Anthropic by newapi (no is_error flag survives).
+      const payload = '{"total_count": 0, "error": "Search failed: rg: regex parse error:\\n    (?:*.py)\\n       ^\\nerror: repetition operator missing expression"}'
+      expect(isToolResultError(tr(payload))).toBe(true)
+    })
+
+    it('JSON {error: "..."} with leading whitespace', () => {
+      expect(isToolResultError(tr('   {"error":"no results"}'))).toBe(true)
+    })
+
+    it('JSON {isError: true}', () => {
+      expect(isToolResultError(tr('{"isError":true}'))).toBe(true)
+    })
+
+    // --- false-positive guards ---
+    it('JSON {error_count: 0} (no `error` field) → not an error', () => {
+      expect(isToolResultError(tr('{"error_count":0,"results":[]}'))).toBe(false)
+    })
+
+    it('JSON {error: null} → not an error', () => {
+      expect(isToolResultError(tr('{"error":null}'))).toBe(false)
+    })
+
+    it('JSON {error: ""} (empty string) → not an error', () => {
+      expect(isToolResultError(tr('{"error":""}'))).toBe(false)
+    })
+
+    it('JSON normal result without error field → not an error', () => {
+      expect(isToolResultError(tr('{"results":[{"path":"a.ts"}],"count":1}'))).toBe(false)
+    })
+
+    it('plain text normal result → not an error', () => {
+      expect(isToolResultError(tr('found 3 matches'))).toBe(false)
+    })
+
+    it('starts with { but invalid JSON → not an error (no throw)', () => {
+      expect(isToolResultError(tr('{not valid json'))).toBe(false)
+    })
+
+    it('array content (non-string) without is_error → not an error', () => {
+      expect(isToolResultError(tr([{ type: 'text', text: 'ok' }]))).toBe(false)
+    })
+  })
+
+  // --------------------------------------------------------------------
   // Forced advisor (forceAdvisor: true) — deterministic pre-consultation
   // --------------------------------------------------------------------
   describe('forced advisor trigger detection (pure)', () => {
@@ -1477,6 +1546,19 @@ describe('EscalateDispatcher', () => {
         { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'Error: file not found' }] },
       ] as never)
       expect(trigger?.type).toBe('tool-error')
+    })
+
+    it('tool-error: JSON-wrapped tool_result with error field (newapi-converted search failure)', () => {
+      // OpenAI `role:"tool"` → Anthropic `role:"user"` + tool_result; the
+      // OpenAI tool protocol has no is_error flag, so the error only survives
+      // as a JSON `{error:"..."}` field inside content.
+      const payload = '{"total_count": 0, "error": "Search failed: rg: regex parse error"}'
+      const trigger = detectForcedAdvisor([
+        { role: 'user', content: 'q' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 's1', name: 'search_files', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 's1', content: payload }] },
+      ] as never)
+      expect(trigger).toEqual({ type: 'tool-error', question: '工具报错的原因？修复建议？' })
     })
 
     it('tool-count: exactly 5 real tool_use → trigger', () => {

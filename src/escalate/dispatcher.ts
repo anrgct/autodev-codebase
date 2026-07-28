@@ -361,6 +361,14 @@ export function countRealToolUses(messages: AnthropicMessage[]): number {
  * Heuristic: does this `tool_result` block represent an error? Anthropic
  * defines an `is_error` flag, but most clients only put error text in the
  * content. Conservative pattern match on the content string. Tunable.
+ *
+ * Three layers:
+ *   1. Anthropic native `is_error` flag.
+ *   2. Plain-text error prefixes (`Error:`, `Err:`) or `<error>` tags.
+ *   3. JSON-wrapped tool results whose payload carries an `error` field —
+ *      common for MCP / search tools (e.g. `{"total_count":0,"error":"..."}`)
+ *      that don't set `is_error`, especially after OpenAI→Anthropic conversion
+ *      (newapi etc.) where the OpenAI tool protocol has no error flag at all.
  */
 export function isToolResultError(block: AnthropicContentBlock): boolean {
   if (block.is_error === true) return true
@@ -368,6 +376,20 @@ export function isToolResultError(block: AnthropicContentBlock): boolean {
   if (typeof c === 'string') {
     if (/^\s*(error|err):\s/i.test(c)) return true
     if (c.includes('<error>')) return true
+    // JSON-wrapped payload with an error field. Only attempt parse when the
+    // content looks like a JSON object to avoid overhead on plain text, and
+    // require `error` to be a non-empty string (so `{error_count:0}` or
+    // `{error:null}` don't false-positive).
+    const trimmed = c.trimStart()
+    if (trimmed.charCodeAt(0) === 123 /* '{' */) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>
+        if (parsed && typeof parsed === 'object') {
+          if (typeof parsed['error'] === 'string' && parsed['error'].length > 0) return true
+          if (parsed['isError'] === true) return true
+        }
+      } catch { /* not valid JSON — ignore */ }
+    }
   }
   return false
 }
