@@ -10,14 +10,14 @@ advisor 模式依赖 flash **自愿**调用 `advisor` tool，但实际中 flash 
 
 | 规则 | 触发条件 | 预设 question |
 |------|---------|--------------|
-| user-turn | messages 末尾是 user 且 content **不含** `tool_result` | 「用户指令的核心需求？是否有歧义？」 |
-| tool-error | messages 末尾是 user 含 `tool_result`，且末尾 `tool_result` 为 error | 「工具报错的原因？修复建议？」 |
-| tool-count | messages 末尾是 user 含 `tool_result`，且 history 中真实工具调用**轮次**数 N>0 且 N%5==0（一个 assistant 消息里多个 tool_use 算 1 轮，不拆开计数） | 「当前方向是否正确？是否有错漏？下一步建议？」 |
+| user-turn | messages 末尾是 user 且 content **不全为** `tool_result`（纯文本，或 `tool_result`+`text` 混合） | 「用户指令的核心需求？是否有歧义？」 |
+| tool-error | messages 末尾是 user 且 content **全部为** `tool_result`，且末尾 `tool_result` 为 error | 「工具报错的原因？修复建议？」 |
+| tool-count | messages 末尾是 user 且 content **全部为** `tool_result`，且 history 中真实工具调用**轮次**数 N>0 且 N%5==0（一个 assistant 消息里多个 tool_use 算 1 轮，不拆开计数） | 「当前方向是否正确？是否有错漏？下一步建议？」 |
 | task-done | flash 响应内容不含 `tool_use`（proxy 在 buffer 内判定，非 messages 预处理） | 「任务完成了吗？」 |
 
 **优先级/互斥规则：** 
-- `tool-error` > `tool-count`（同属末尾 user含tool_result 类）
-- `user-turn` 与 `tool-*` 互斥（末尾状态不同）
+- `tool-error` > `tool-count`（同属末尾 user **全为** tool_result 类）
+- `user-turn` 与 `tool-*` 互斥（按末尾 content 是否**纯** tool_result 区分；混合 `tool_result`+`text` 归 user-turn）
 - `task-done` 与其他规则**独立**（在 flash 响应后判定，而非 messages 预处理阶段），但每个请求至多触发一次（`taskDoneTriggered` 标志防护）。
 
 ## 代码背景
@@ -389,6 +389,26 @@ advisor 排除、stateless 去重、`tool-error > tool-count` 优先级均不变
 **改动文件：** `src/escalate/dispatcher.ts`（`countRealToolUses` 实现改 + 注释升级为「rounds」语义）；`src/escalate/__tests__/dispatcher.spec.ts`（3 处测试名/注释对齐「rounds」；新增 2 个用例：batch 单轮不触发、batch+单轮累计到 5 触发）。
 
 **验证：** type-check escalate 零错误；escalate 全套 7 文件 / 241 测试通过（原 239 + 新增 2），零回归。
+
+### 2026-07-29 — 修订: user-turn / tool-* 判定从「含 tool_result」改为「纯 tool_result」（修复混合消息误判）
+
+**问题：** 某些 agentic 客户端（如 Claude Code）在返回 `tool_result` 的同时允许用户追加文本指令，形成 `tool_result + text` 的混合末尾 user 消息。原判定以「末尾 user 消息**是否含** tool_result」区分 user-turn 与 tool-*：只要含 tool_result 就归入工具循环（tool-error / tool-count）。结果用户在工具循环中插话催促/改需求（如 `tool_result` + 「立刻给我答案」）时，系统忽略 text 表达的新意图，仍按工具循环处理（甚至触发 tool-count 回顾），语义错位。
+
+**修复：** tool-loop 判定改为要求末尾 user 消息**全部** block 都是 tool_result（`blocks.length > 0 && toolResults.length === blocks.length`）。一旦掺入 text 等其他 block，即视为用户新 turn（rule 1）。
+
+**行为对照：**
+
+| 末尾 user content | 旧判定 | 新判定 |
+|-------------------|--------|--------|
+| 纯文本 / `[{text}]` | user-turn | user-turn（不变） |
+| `[{tool_result}]` / 多个 tool_result | tool-error / tool-count | tool-error / tool-count（不变） |
+| `[{tool_result}, {text}]`（混合） | tool-error / tool-count | **user-turn**（修复） |
+
+stateless 去重不受影响：混合消息是「用户主动插话」的离散事件，下一轮请求末尾恢复纯 tool_result（工具循环）或纯 text（新 turn），不会重复触发。
+
+**改动文件：** `src/escalate/dispatcher.ts`（`detectForcedAdvisor` 加 `isPureToolResults` 判定 + 注释）；`src/escalate/__tests__/dispatcher.spec.ts`（新增混合消息用例：N=5 时 tool_result+text 仍走 user-turn）。
+
+**验证：** type-check escalate 零错误；escalate 全套 7 文件 / 242 测试通过（原 241 + 新增 1），零回归。
 
 ## 总结
 

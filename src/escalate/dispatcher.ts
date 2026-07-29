@@ -496,6 +496,11 @@ export function isToolResultError(block: AnthropicContentBlock): boolean {
  *
  * Priority: tool-error > tool-count; user-turn is mutually exclusive with the
  * tool-* rules (they key off different trailing shapes). At most one trigger.
+ *
+ * Tool-loop detection requires the trailing user message to be composed
+ * ENTIRELY of tool_result blocks. A mixed message (tool_result + text) means
+ * the user appended a new instruction alongside the tool results → treat it
+ * as a fresh user turn (rule 1), not a tool-loop step.
  */
 export function detectForcedAdvisor(messages: AnthropicMessage[]): ForcedAdvisorTrigger | null {
   if (!Array.isArray(messages) || messages.length === 0) return null
@@ -505,8 +510,11 @@ export function detectForcedAdvisor(messages: AnthropicMessage[]): ForcedAdvisor
   const blocks = Array.isArray(last.content) ? last.content : []
   const toolResults = blocks.filter((b) => b.type === 'tool_result')
 
-  if (toolResults.length === 0) {
-    // Trailing user message without tool_result → a fresh user turn (rule 1).
+  // Only a trailing user message made up entirely of tool_result blocks is a
+  // tool-loop step. A mixed tool_result + text message is a fresh user turn
+  // (the user appended a new instruction alongside the tool results).
+  const isPureToolResults = blocks.length > 0 && toolResults.length === blocks.length
+  if (!isPureToolResults) {
     return { type: 'user-turn', question: FORCE_ADVISOR_USER_TURN_QUESTION }
   }
 

@@ -1703,6 +1703,27 @@ describe('EscalateDispatcher', () => {
       expect(trigger?.type).toBe('user-turn')
     })
 
+    it('user-turn: mixed tool_result + text → user-turn even when N%5==0', () => {
+      // 5 real tool rounds; a pure tool_result trailing message would trigger
+      // tool-count (N=5). But mixing in a text block makes it a user-turn:
+      // the user appended a new instruction alongside the tool results.
+      const msgs: unknown[] = [{ role: 'user', content: 'q' }]
+      for (let i = 0; i < 4; i++) {
+        msgs.push({ role: 'assistant', content: [{ type: 'tool_use', id: `r${i}`, name: 'read_file', input: {} }] })
+        msgs.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `r${i}`, content: 'ok' }] })
+      }
+      msgs.push({ role: 'assistant', content: [{ type: 'tool_use', id: 'r4', name: 'read_file', input: {} }] })
+      msgs.push({
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'r4', content: 'some code', is_error: false },
+          { type: 'text', text: '立刻给我答案' },
+        ],
+      })
+      const trigger = detectForcedAdvisor(msgs as never)
+      expect(trigger).toEqual({ type: 'user-turn', question: '用户指令的核心需求？是否有歧义？' })
+    })
+
     it('tool-error: trailing tool_result with is_error=true', () => {
       const trigger = detectForcedAdvisor([
         { role: 'user', content: 'q' },
