@@ -434,17 +434,19 @@ export type ForcedAdvisorTrigger =
   | { type: 'task-done'; question: string }
 
 /**
- * Count real (non-advisor) `tool_use` blocks across all messages. Advisor
- * tool_use blocks (forced or voluntary) are excluded so they don't pollute
- * the "every N real tools" cadence.
+ * Count real (non-advisor) tool-use *rounds* across all messages. A single
+ * assistant message that issues multiple `tool_use` blocks in one turn counts
+ * as ONE round — batched calls must not accelerate the cadence, otherwise a
+ * single productive turn (e.g. 5 parallel reads) would immediately trigger an
+ * advisor check-in the very next request. Advisor tool_use blocks (forced or
+ * voluntary) are excluded so they don't pollute the "every N real tools"
+ * cadence.
  */
 export function countRealToolUses(messages: AnthropicMessage[]): number {
   let n = 0
   for (const m of messages) {
-    if (!Array.isArray(m.content)) continue
-    for (const b of m.content) {
-      if (b.type === 'tool_use' && b.name !== ADVISOR_TOOL_NAME) n++
-    }
+    if (m.role !== 'assistant' || !Array.isArray(m.content)) continue
+    if (m.content.some((b) => b.type === 'tool_use' && b.name !== ADVISOR_TOOL_NAME)) n++
   }
   return n
 }

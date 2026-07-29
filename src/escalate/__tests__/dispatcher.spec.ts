@@ -1732,7 +1732,8 @@ describe('EscalateDispatcher', () => {
       expect(trigger).toEqual({ type: 'tool-error', question: '工具报错的原因？修复建议？' })
     })
 
-    it('tool-count: exactly 5 real tool_use → trigger', () => {
+    it('tool-count: exactly 5 tool_use rounds → trigger', () => {
+      // 5 assistant turns, each with 1 tool_use → 5 rounds → divisible by 5
       const msgs: unknown[] = [{ role: 'user', content: 'q' }]
       for (let i = 0; i < 5; i++) {
         msgs.push({ role: 'assistant', content: [{ type: 'tool_use', id: `r${i}`, name: 'read_file', input: {} }] })
@@ -1743,7 +1744,7 @@ describe('EscalateDispatcher', () => {
     })
 
     it('tool-count: advisor tool_use is excluded from the count', () => {
-      // 4 real tool_use + 1 advisor tool_use → real count = 4, not divisible by 5
+      // 4 real rounds + 1 advisor round → real count = 4, not divisible by 5
       const msgs: unknown[] = [{ role: 'user', content: 'q' }]
       for (let i = 0; i < 4; i++) {
         msgs.push({ role: 'assistant', content: [{ type: 'tool_use', id: `r${i}`, name: 'read_file', input: {} }] })
@@ -1754,13 +1755,73 @@ describe('EscalateDispatcher', () => {
       expect(detectForcedAdvisor(msgs as never)).toBeNull()
     })
 
-    it('tool-count: 3 real tool_use → no trigger', () => {
+    it('tool-count: 3 tool_use rounds → no trigger', () => {
       const msgs: unknown[] = [{ role: 'user', content: 'q' }]
       for (let i = 0; i < 3; i++) {
         msgs.push({ role: 'assistant', content: [{ type: 'tool_use', id: `r${i}`, name: 'grep', input: {} }] })
         msgs.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `r${i}`, content: 'ok' }] })
       }
       expect(detectForcedAdvisor(msgs as never)).toBeNull()
+    })
+
+    it('tool-count: batched tool_use (5 in one assistant turn) counts as 1 round → no trigger', () => {
+      // A single assistant message with 5 parallel tool_use blocks is ONE round,
+      // not 5 — batched calls must not accelerate the cadence.
+      const msgs: unknown[] = [
+        { role: 'user', content: 'q' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'r0', name: 'read_file', input: {} },
+            { type: 'tool_use', id: 'r1', name: 'read_file', input: {} },
+            { type: 'tool_use', id: 'r2', name: 'read_file', input: {} },
+            { type: 'tool_use', id: 'r3', name: 'read_file', input: {} },
+            { type: 'tool_use', id: 'r4', name: 'read_file', input: {} },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'r0', content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'r1', content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'r2', content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'r3', content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'r4', content: 'ok' },
+          ],
+        },
+      ]
+      expect(detectForcedAdvisor(msgs as never)).toBeNull()
+    })
+
+    it('tool-count: batch round + 4 single rounds = 5 rounds → trigger', () => {
+      // 1 batched turn (3 tool_use) counts as 1 round; plus 4 single-turn
+      // rounds → 5 rounds total → trigger. Proves batch doesn't break the
+      // cadence, it just counts per-turn.
+      const msgs: unknown[] = [{ role: 'user', content: 'q' }]
+      // round 1: batch of 3 tool_use in one assistant message
+      msgs.push({
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'b0', name: 'read_file', input: {} },
+          { type: 'tool_use', id: 'b1', name: 'grep', input: {} },
+          { type: 'tool_use', id: 'b2', name: 'read_file', input: {} },
+        ],
+      })
+      msgs.push({
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'b0', content: 'ok' },
+          { type: 'tool_result', tool_use_id: 'b1', content: 'ok' },
+          { type: 'tool_result', tool_use_id: 'b2', content: 'ok' },
+        ],
+      })
+      // rounds 2-5: single tool_use each
+      for (let i = 0; i < 4; i++) {
+        msgs.push({ role: 'assistant', content: [{ type: 'tool_use', id: `r${i}`, name: 'read_file', input: {} }] })
+        msgs.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `r${i}`, content: 'ok' }] })
+      }
+      const trigger = detectForcedAdvisor(msgs as never)
+      expect(trigger).toEqual({ type: 'tool-count', question: '当前方向是否正确？是否有错漏？下一步建议？' })
     })
 
     it('priority: tool-error beats tool-count (5 tools + last is error)', () => {

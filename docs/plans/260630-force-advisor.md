@@ -12,7 +12,7 @@ advisor 模式依赖 flash **自愿**调用 `advisor` tool，但实际中 flash 
 |------|---------|--------------|
 | user-turn | messages 末尾是 user 且 content **不含** `tool_result` | 「用户指令的核心需求？是否有歧义？」 |
 | tool-error | messages 末尾是 user 含 `tool_result`，且末尾 `tool_result` 为 error | 「工具报错的原因？修复建议？」 |
-| tool-count | messages 末尾是 user 含 `tool_result`，且 history 中真实 tool_use 总数 N>0 且 N%5==0 | 「当前方向是否正确？是否有错漏？下一步建议？」 |
+| tool-count | messages 末尾是 user 含 `tool_result`，且 history 中真实工具调用**轮次**数 N>0 且 N%5==0（一个 assistant 消息里多个 tool_use 算 1 轮，不拆开计数） | 「当前方向是否正确？是否有错漏？下一步建议？」 |
 | task-done | flash 响应内容不含 `tool_use`（proxy 在 buffer 内判定，非 messages 预处理） | 「任务完成了吗？」 |
 
 **优先级/互斥规则：** 
@@ -361,6 +361,35 @@ flash 据此产生的复述写进它自己的 reasoning_content → 进客户端
 
 **验证：** type-check 零错误；反向验证（禁用 JSON 探测后 4 个 JSON-error 用例精准失败、8 个误报守卫不受影响）；escalate 全套 7 文件 / 206 测试通过，零回归。
 
+### 2026-07-29 — 修订: tool-count 计数从「tool_use block 数」改为「调用轮次数」（修复 batch 调用被过早触发）
+
+**问题：** 一个 assistant 消息可能一口气发起多个 `tool_use`（并行读多个文件等，极端 5 个）。原 `countRealToolUses` 按 **block 数** 累计，导致单轮批量调用直接把 N 顶到 5 → 下一轮 tool_result 请求立刻触发 tool-count。但批量调用恰恰说明 assistant 刚完成一次高效、方向明确的统一规划，紧接着就拦截去问 pro「方向对不对」几乎总是得到「正确，继续」——打断感强、ROI 低。而原设计意图是「每 5 次**独立**工具调用做一次中期回顾」。
+
+**修复：** `countRealToolUses` 改为按 **assistant 轮次** 计数——一个 assistant 消息只要含任意非 advisor 的 `tool_use` 就算 **1 轮**，不关心该消息里有几个 block。
+
+```typescript
+// before: 数 block
+for (const b of m.content) {
+  if (b.type === 'tool_use' && b.name !== ADVISOR_TOOL_NAME) n++
+}
+// after: 数轮次（一个 assistant 消息算 1）
+if (m.role === 'assistant' && m.content.some(b => b.type === 'tool_use' && b.name !== ADVISOR_TOOL_NAME)) n++
+```
+
+**行为对照：**
+
+| 场景 | 旧 N | 新 N（轮次） | 触发 |
+|------|------|------------|------|
+| 5 轮 × 每轮 1 个 tool_use | 5 | 5 | ✅（不变） |
+| 1 轮 × 5 个 tool_use（batch） | 5 | 1 | ❌ 旧触发 / 新不触发 |
+| 1 batch(3) + 4 单个 | 7 | 5 | ❌ 旧不踩 / 新触发 |
+
+advisor 排除、stateless 去重、`tool-error > tool-count` 优先级均不变。N 单调递增、checkpoint 离散，去重仍天然成立。
+
+**改动文件：** `src/escalate/dispatcher.ts`（`countRealToolUses` 实现改 + 注释升级为「rounds」语义）；`src/escalate/__tests__/dispatcher.spec.ts`（3 处测试名/注释对齐「rounds」；新增 2 个用例：batch 单轮不触发、batch+单轮累计到 5 触发）。
+
+**验证：** type-check escalate 零错误；escalate 全套 7 文件 / 241 测试通过（原 239 + 新增 2），零回归。
+
 ## 总结
 
 **核心成果：**
@@ -375,3 +404,5 @@ flash 据此产生的复述写进它自己的 reasoning_content → 进客户端
 - `"user-turn,tool-error"` — 仅启用指定规则
 
 **后续可调点：** `isToolResultError` 的 content 启发式阈值；`FORCE_ADVISOR_TOOL_COUNT_INTERVAL`。
+
+**已知边界（暂不修）：tool-count 不排除已被 tool-error 关注过的轮次。** 某 assistant 轮次若因其 tool_result 报错而触发过 tool-error，pro 已被咨询；但该 assistant tool_use 消息仍在客户端历史里，仍会被 `countRealToolUses` 数进轮次 → 后续 N 踩到 5 倍数时 tool-count 会冗余触发一次（pro 多半回「方向正确，继续」）。不修原因：forced 注入不进客户端历史（决策），stateless 下无信号识别「上一轮触发过 tool-error」；唯一可行的历史扫描方案（按 `tool_use_id` 配对、剔除 error 轮次）只覆盖 tool-error、不覆盖 user-turn/task-done，且会把语义从「每 N 次真实调用」漂移成「每 N 次成功调用」。影响面窄、冗余成本低（多一次 pro 调用）。若未来观测到 agentic 高错误率场景下频繁冗余，再上历史扫描。
