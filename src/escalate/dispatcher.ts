@@ -127,6 +127,49 @@ function injectForcedAnnounceNonStream(proResponseText: string, announce: string
   return Buffer.from(newBody, 'utf-8')
 }
 
+/**
+ * Build a flash assistant message from the parsed non-stream response content
+ * blocks, for the task-done rule. Thinking blocks are preserved as-is (type
+ * 'thinking', with their original signature) so pro sees the same structure
+ * flash produced — reasoning in a thinking block, answer in a text block.
+ */
+function buildFlashAssistantMessage(content: AnthropicContentBlock[]): AnthropicMessage {
+  const blocks: AnthropicContentBlock[] = []
+  for (const b of content) {
+    if (b.type === 'thinking' && b.thinking) {
+      blocks.push(b)
+    } else if (b.type === 'text' && b.text) {
+      blocks.push(b)
+    }
+  }
+  if (blocks.length === 0) {
+    return { role: 'assistant', content: '[flash produced no textual content]' }
+  }
+  return { role: 'assistant', content: blocks }
+}
+
+/**
+ * Build a flash assistant message from accumulated thinking/text strings
+ * (streaming task-done path). Thinking is reconstructed as a proper thinking
+ * block (with collected signature) so pro sees the same structure flash
+ * produced.
+ */
+function buildFlashAssistantMessageFromAccumulated(
+  thinking: string | undefined,
+  thinkingSignature: string | undefined,
+  text: string | undefined,
+): AnthropicMessage | null {
+  if (!thinking && !text) return null
+  const blocks: AnthropicContentBlock[] = []
+  if (thinking) {
+    blocks.push({ type: 'thinking', thinking, ...(thinkingSignature ? { signature: thinkingSignature } : {}) })
+  }
+  if (text) {
+    blocks.push({ type: 'text', text })
+  }
+  return { role: 'assistant', content: blocks }
+}
+
 /** Internal — never throw across the dispatcher boundary; convert to a structured error result. */
 export class DispatcherError extends Error {
   constructor(message: string, public readonly status: number = 502) {
@@ -343,6 +386,33 @@ function buildForcedAdvisorPromptByType(
       'Verify whether the task is fully complete or if something is missing.',
   }[type]
   return { role: 'user', content: `[Forced advisor — ${context} Task: ${question}]` }
+}
+
+/**
+ * Build the user message for forced self-report takeover. Same trigger types
+ * as advisor, but the role is "takeover agent" — pro must act directly with
+ * tools to complete the task, not stop after advising.
+ *
+ *   user-turn   — take over from the start, make your own plan
+ *   tool-error  — a tool errored, diagnose and fix it yourself
+ *   tool-count  — mid-task check, correct course or conclude if already done
+ *   task-done   — flash gave a final answer, verify and either confirm or continue
+ */
+function buildForcedSelfReportPromptByType(
+  type: ForcedAdvisorTrigger['type'],
+  question: string,
+): AnthropicMessage {
+  const context = {
+    'user-turn':
+      'You are taking over this task from the start. Do not assume any prior approach is correct — make your own judgment about the user\'s intent.',
+    'tool-error':
+      'You are taking over after a tool error. Re-evaluate the situation independently — do not assume the previous approach was correct. Decide for yourself whether to fix the error, try a different approach, or conclude the task.',
+    'tool-count':
+      'You are taking over mid-task. Re-evaluate whether the current direction is on track. Correct course if needed, or conclude the task if it is already complete.',
+    'task-done':
+      'The flash model has given the answer above. Verify whether the task is truly complete. If complete, confirm concisely. If something is missing or wrong, fix it.',
+  }[type]
+  return { role: 'user', content: `[Forced takeover — ${context} Task: ${question}. IMPORTANT: do NOT stop after merely answering the question — go on and execute the actual work with tool calls. Only give a final answer without tools when the task is genuinely complete. You have only ONE turn of control — after this turn the task is handed back to flash model. Before calling tools, briefly state your full plan so flash model can continue if needed.]` }
 }
 
 /**
@@ -784,6 +854,29 @@ export class EscalateDispatcher {
   }
 
   /**
+   * Build a pro body for forced self-report: inject pro contract, force model,
+   * KEEP client tools (unlike advisor's buildProAdvisorBody which strips them),
+   * and append framing messages so pro acts as an independent "takeover" agent
+   * rather than a passive continuation of flash's work.
+   *
+   * The framing messages are built by `buildForcedAdvisorPromptByType` (reused
+   * from advisor mode) — for pre-request triggers it's just the framing user
+   * message; for task-done it's [flash's assistant message, task-done framing].
+   */
+  private buildForcedProBody(
+    rawBody: unknown,
+    prependMessages: AnthropicMessage[],
+  ): Record<string, unknown> {
+    const base = (rawBody ?? {}) as Record<string, unknown>
+    const originalMessages = Array.isArray(base['messages']) ? base['messages'] as AnthropicMessage[] : []
+    const bodyWithMessages: Record<string, unknown> = {
+      ...base,
+      messages: [...originalMessages, ...prependMessages],
+    }
+    return injectContract(bodyWithMessages, this.config.proModel, this.config.proModel)
+  }
+
+  /**
    * Build a body targeted at a specific tier (used by downgrade retry to flash).
    */
   private buildFlashRetryBody(rawBody: unknown): Record<string, unknown> {
@@ -1027,6 +1120,7 @@ export class EscalateDispatcher {
         return this.dispatchDirectPro(rawBody, isStream, clientHeaders, clientSignal, {
           proReason: 'forced',
           announce,
+          prependMessages: [buildForcedSelfReportPromptByType(trigger.type, trigger.question)],
         })
       }
     }
@@ -1058,7 +1152,7 @@ export class EscalateDispatcher {
     isStream: boolean,
     clientHeaders: Record<string, string | string[] | undefined>,
     clientSignal?: AbortSignal,
-    opts?: { proReason?: EscalationReason; announce?: string }
+    opts?: { proReason?: EscalationReason; announce?: string; prependMessages?: AnthropicMessage[] }
   ): Promise<DispatchResult> {
     if (isStream) {
       return this.dispatchDirectProStream(rawBody, clientHeaders, clientSignal, opts)
@@ -1070,11 +1164,13 @@ export class EscalateDispatcher {
     rawBody: unknown,
     clientHeaders: Record<string, string | string[] | undefined>,
     clientSignal?: AbortSignal,
-    opts?: { proReason?: EscalationReason; announce?: string }
+    opts?: { proReason?: EscalationReason; announce?: string; prependMessages?: AnthropicMessage[] }
   ): Promise<DispatchResult> {
     const proReason = opts?.proReason ?? 'passthrough'
     const announce = opts?.announce
-    const proBody = this.buildProBody(rawBody)
+    const proBody = opts?.prependMessages
+      ? this.buildForcedProBody(rawBody, opts.prependMessages)
+      : this.buildProBody(rawBody)
     const proResp = await this.callUpstream(proBody, clientHeaders, clientSignal)
     const path: Array<'flash' | 'pro'> = ['pro']
 
@@ -1150,11 +1246,13 @@ export class EscalateDispatcher {
     rawBody: unknown,
     clientHeaders: Record<string, string | string[] | undefined>,
     clientSignal?: AbortSignal,
-    opts?: { proReason?: EscalationReason; announce?: string }
+    opts?: { proReason?: EscalationReason; announce?: string; prependMessages?: AnthropicMessage[] }
   ): Promise<DispatchResult> {
     const proReason = opts?.proReason ?? 'passthrough'
     const announce = opts?.announce
-    const proBody = this.buildProBody(rawBody)
+    const proBody = opts?.prependMessages
+      ? this.buildForcedProBody(rawBody, opts.prependMessages)
+      : this.buildProBody(rawBody)
     const proResp = await this.callUpstream(proBody, clientHeaders, clientSignal)
 
     if (!proResp.ok || !proResp.body) {
@@ -1301,7 +1399,11 @@ export class EscalateDispatcher {
         if (!flashHadToolUse) {
           this.logger.info?.(`[escalate] forced self-report (task-done) — flash answered without tools, re-answering on pro`)
           path.push('pro')
-          const proBodyTd = this.buildProBody(rawBody)
+          const flashAssistantMsg = flashParsedTd
+            ? buildFlashAssistantMessage(flashParsedTd.content)
+            : { role: 'assistant' as const, content: '[flash produced no textual content]' }
+          const framingMsg = buildForcedSelfReportPromptByType('task-done', FORCE_ADVISOR_TASK_DONE_QUESTION)
+          const proBodyTd = this.buildForcedProBody(rawBody, [flashAssistantMsg, framingMsg])
           const proRespTd = await this.callUpstream(proBodyTd, clientHeaders, clientSignal)
           if (!proRespTd.ok) {
             const errBuf = Buffer.from(await proRespTd.arrayBuffer())
@@ -1514,14 +1616,22 @@ export class EscalateDispatcher {
               const textIdx = rewriter.allocate()
               controller.enqueue(Buffer.from(
                 `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: textIdx, content_block: { type: 'text', text: '' } })}\n\n` +
-                `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: announceTd + '\n\n' } })}\n\n`,
+                `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: '\n\n' + announceTd + '\n\n' } })}\n\n`,
                 'utf-8'
               ))
 
               // Call pro: thinking+text → text_delta on textIdx, tool_use →
               // transparent independent block. streamProAsTextWithTools closes
               // the text block and emits message_delta+message_stop on end.
-              const proBodyTd = dispatcher.buildProBody(rawBody)
+              // Forced takeover: pro receives flash's think+content (downgraded
+              // to text) + the task-done framing so it can independently judge
+              // completion or continue with tools.
+              const flashAssistantMsg = buildFlashAssistantMessageFromAccumulated(
+                flashResult.flashThinking, flashResult.flashThinkingSignature, flashResult.flashText
+              )
+              const framingMsg = buildForcedSelfReportPromptByType('task-done', FORCE_ADVISOR_TASK_DONE_QUESTION)
+              const prependMsgs = flashAssistantMsg ? [flashAssistantMsg, framingMsg] : [framingMsg]
+              const proBodyTd = dispatcher.buildForcedProBody(rawBody, prependMsgs)
               const proRespTd = await dispatcher.callUpstream(proBodyTd, clientHeaders, localSignal)
               if (!proRespTd.ok || !proRespTd.body) {
                 const errText = proRespTd.body ? await proRespTd.text().catch(() => '') : ''
@@ -1683,7 +1793,7 @@ export class EscalateDispatcher {
       /** Swallow message_delta + message_stop (task-done mode: the caller will append a pro sub-stream and emit its own termination). stopReason is captured for the caller to re-synthesize if needed. */
       swallowTermination?: boolean
     },
-  ): Promise<{ outcome: 'done'; hadToolUse?: boolean; stopReason?: string; lastThinkingIndex?: number } | { outcome: 'switched'; reason?: string; lastThinkingIndex?: number }> {
+  ): Promise<{ outcome: 'done'; hadToolUse?: boolean; stopReason?: string; lastThinkingIndex?: number; flashThinking?: string; flashThinkingSignature?: string; flashText?: string } | { outcome: 'switched'; reason?: string; lastThinkingIndex?: number }> {
     const swallowThinkingStop = options?.swallowThinkingStop ?? false
     const swallowThinkingStart = options?.swallowThinkingStart ?? false
     const forceThinkingIndex = options?.forceThinkingIndex
@@ -1697,6 +1807,9 @@ export class EscalateDispatcher {
     let mode: 'peeking' | 'passthrough' = 'peeking'
     let hadToolUse = false         // task-done: did the sub-stream contain a tool_use block?
     let stopReason: string | undefined  // task-done: captured from message_delta when swallowTermination
+    let flashThinkingAcc = ''      // task-done: accumulated thinking_delta.thinking (for flashAssistantMsg)
+    let flashThinkingSig: string | undefined  // task-done: accumulated signature_delta (for thinking block reconstruction)
+    let flashTextAcc = ''          // task-done: accumulated text_delta.text (for flashAssistantMsg)
     // --- thinking-block fusion state ---
     // When fusing flash + pro thinking into ONE client block, flash's thinking
     // stop is swallowed (block left open), the marker is injected as a delta,
@@ -1758,7 +1871,7 @@ export class EscalateDispatcher {
           pendingThinkingStopBytes = null
         }
         flushTextBlock()
-        return { outcome: 'done', hadToolUse, stopReason, lastThinkingIndex }
+        return { outcome: 'done', hadToolUse, stopReason, lastThinkingIndex, flashThinking: swallowTermination ? flashThinkingAcc : undefined, flashThinkingSignature: swallowTermination ? flashThinkingSig : undefined, flashText: swallowTermination ? flashTextAcc : undefined }
       }
       if (!value || value.length === 0) continue
 
@@ -1787,6 +1900,18 @@ export class EscalateDispatcher {
                 if (sr) stopReason = sr
               }
               continue
+            }
+            if (swallowTermination) {
+              const td = isTextDelta(line)
+              if (td !== undefined) flashTextAcc += td
+              const thd = isThinkingDelta(line)
+              if (thd !== undefined) flashThinkingAcc += thd
+              if (ev.type === 'content_block_delta') {
+                const delta = (ev as { delta?: { type?: string; signature?: string } }).delta
+                if (delta?.type === 'signature_delta' && delta.signature) {
+                  flashThinkingSig = (flashThinkingSig ?? '') + delta.signature
+                }
+              }
             }
             controller.enqueue(rewriteIndexInLine(line, rewriter))
           } else {
@@ -1859,6 +1984,7 @@ export class EscalateDispatcher {
         // --- thinking_delta: forward immediately ---
         const thinkText = isThinkingDelta(line)
         if (thinkText !== undefined) {
+          if (swallowTermination) flashThinkingAcc += thinkText
           // If we were buffering a text block, something is wrong (thinking
           // shouldn't appear during a text block). Flush defensively.
           if (bufferingTextBlock) {
@@ -1876,6 +2002,7 @@ export class EscalateDispatcher {
         if (txt !== undefined) {
           flushPendingEventTo('text')
           textBlockAcc += txt
+          if (swallowTermination) flashTextAcc += txt
           textBlockBufferedBytes = concatBytes(textBlockBufferedBytes, rewriteIndexInLine(line, rewriter))
 
           const decision = detectMarkerPrefix(textBlockAcc)
@@ -2041,6 +2168,12 @@ export class EscalateDispatcher {
         // flushPendingEventTo is REQUIRED here: content_block_delta event:
         // lines (e.g. input_json_delta for tool_use args) are deferred above
         // and would be orphaned without this flush.
+        if (swallowTermination && event.type === 'content_block_delta') {
+          const delta = (event as { delta?: { type?: string; signature?: string } }).delta
+          if (delta?.type === 'signature_delta' && delta.signature) {
+            flashThinkingSig = (flashThinkingSig ?? '') + delta.signature
+          }
+        }
         flushPendingEventTo('client')
         controller.enqueue(rewriteIndexInLine(line, rewriter))
       }
@@ -3223,7 +3356,7 @@ export class EscalateDispatcher {
           // switching block types so content doesn't run together.
           const blockType = cb && typeof cb === 'object' && 'type' in cb ? (cb.type as string) : null
           if (textBlockOpen && blockType === 'text' && currentBlockType === 'thinking') {
-            emit('content_block_delta', { type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: '\n' } })
+            emit('content_block_delta', { type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: '\n\n--- [proxy: pro answering] ---\n\n' } })
           }
           if (blockType === 'thinking' || blockType === 'text') {
             currentBlockType = blockType as 'thinking' | 'text'

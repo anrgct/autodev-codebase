@@ -365,6 +365,77 @@ flash thinking(0) → flash text(1) → [吞终止事件]
 
 **验证：** escalate 全套 7 文件 / 233 测试通过（+1 新增），零回归。
 
+### 2026-07-28 — forced pro 接管模式（取代直接转发 rawBody，已实施）
+
+**问题（实测发现两个痛点）：**
+1. **pro 顺着 flash 思路走** — pre-request forced 命中后 `dispatchDirectPro` 直接转发 rawBody（`buildProBody` 只 inject contract + force model，messages 原封不动）。pro 看到的是 flash 已经建立的完整对话历史（thinking + tool_use + tool_result），默认自己是「接续者」，顺延 flash 方向，切换到 pro 没有发挥独立判断的作用
+2. **task-done 无法收敛** — task-done 走 pro 时 `buildProBody` 保留了全部客户端 tools。pro 输出 tool_use → 客户端执行 → tool_result 回来 → `detectForcedAdvisor` 判定非 error + count 未到阈值 → pre-request 不命中 → 走 flash → flash 看 pro 的 tool_use 继续推进 → flash 答完又触发 task-done → 死循环
+
+**根因：** self-report 的 forced 路径缺少「角色 framing」。对比 advisor 模式的 `buildProAdvisorBody`（`dispatcher.ts:821`）做了两件关键事：① 伪造一条 user message 给 pro 定位角色（`buildForcedAdvisorPromptByType`，`dispatcher.ts:327`）；② strip 所有客户端 tools 只留 no-op `finish`。pro 的角色被锁死成「评论者」。而 self-report 的 `buildProBody`（`dispatcher.ts:781`）两件事都没做——pro 角色完全由 flash 的对话历史塑造。
+
+**新设计：forced pro 接管（两路径统一）**
+
+两个 forced 路径统一为「pro 接管者 + 保留客户端 tools + 独立 framing 引导」。
+
+**framing 文案独立于 advisor** — 初版复用 advisor 的 `buildForcedAdvisorPromptByType`，但实测发现 advisor 文案说「give flash guidance」导致 pro 给完建议就停下（无 tool_use → 客户端误判任务结束）。改为独立的 `buildForcedSelfReportPromptByType`，角色定位是「接管者直接执行」而非「顾问给建议」：
+
+| trigger | advisor（给 flash 建议） | self-report（接管者直接执行） |
+|---------|------------------------|------------------------------|
+| user-turn | "give flash concise actionable guidance" | "make your own judgment... then execute directly with the available tools" |
+| tool-error | "Help flash understand the root cause" | "Diagnose... and fix it — do not merely describe the problem" |
+| tool-count | "Evaluate whether the current approach is on track" | "Correct course if needed, then keep executing" |
+| task-done | "Verify whether the task is fully complete" | "If complete, confirm concisely. If something is missing or wrong, fix it directly" |
+
+标记前缀 `[Forced takeover —`（vs advisor 的 `[Forced advisor —`），遥测可区分。
+
+| 路径 | pro 收到的额外 messages（追加在 rawBody.messages 末尾） |
+|------|------------------------------------------------------|
+| pre-request (user-turn/tool-error/tool-count) | `[buildForcedSelfReportPromptByType(trigger)]` |
+| task-done | `[flash 的 assistant msg(thinking block + text block), buildForcedSelfReportPromptByType({type:'task-done'})]` |
+
+**为什么保留 tools 不会死循环：**
+- framing 让 pro 的默认偏向是「确认收尾」——flash 已选择输出文本而非调工具，pro 需充分理由才推翻
+- 即使 pro 决定继续调工具，是**独立判断后的主动选择**（基于「任务确实没完成」），而非被 flash 剧情绑架的惯性接续
+
+**实现要点：**
+
+1. **新增 `buildForcedProBody(rawBody, prependMessages)`** — 统一的 forced pro body 构造：保留客户端 tools + inject pro contract + messages 末尾追加 prependMessages
+
+2. **新增 `buildForcedSelfReportPromptByType(type, question)`** — self-report 专用 framing 构造，角色是「接管者直接执行」。advisor 的 `buildForcedAdvisorPromptByType` 保持不变
+
+3. **task-done 的 flash assistant message 构造** — thinking 保留为 `type:'thinking'` block（含 signature），text 保留为 `type:'text'` block，两者分开填充：
+   - 非流式 `buildFlashAssistantMessage`：直接保留原始 content blocks（thinking block 含 signature 原样传）
+   - 流式 `buildFlashAssistantMessageFromAccumulated`：从累积的 thinking 文本 + signature_delta 构造 thinking block
+   - **signature 收集**：`peekTierStream` 在 peeking + passthrough 两处检测 `signature_delta` 事件并拼出完整 signature
+
+4. **`peekTierStream` 返回值扩展** — 加 `flashThinking` / `flashThinkingSignature` / `flashText`（swallowTermination 时返回）
+
+5. **`AnthropicContentBlock` 类型** — 加 `signature?: string` 字段
+
+**改动范围（预估）：**
+- `src/escalate/dispatcher.ts` — 新增 `buildForcedProBody` + `buildForcedSelfReportPromptByType`；`dispatch()` 入口 forced 分支改用 `buildForcedProBody`；`dispatchDirectProNonStream/Stream` forced 路径改用 `buildForcedProBody`；`dispatchNonStream/Stream` task-done 路径改用 `buildForcedProBody` + 构造 flashAssistantMsg；`peekTierStream` 累积 `flashThinkingAcc`/`flashThinkingSig`/`flashTextAcc`（peeking + passthrough）+ 返回值扩展
+- `src/escalate/anthropic-protocol.ts` — `AnthropicContentBlock` 加 `signature` 字段
+- `src/escalate/__tests__/dispatcher.spec.ts` — forced 用例更新（断言 pro 收到 framing user message）；task-done 用例更新（断言 pro 收到 flash assistant msg + task-done framing）
+
+**状态：已实施。**
+
+**改动文件清单：**
+
+| 文件 | 操作 | 说明 |
+|------|------|------|
+| `src/escalate/dispatcher.ts` | 修改 | 新增 `buildFlashAssistantMessage`（非流式，保留原始 thinking block 含 signature）+ `buildFlashAssistantMessageFromAccumulated`（流式，从累积 thinking 文本 + signature_delta 构造 thinking block）+ `buildForcedSelfReportPromptByType`（self-report 专用 framing，角色是接管者直接执行）；新增 `buildForcedProBody` 方法；`dispatchDirectPro` 系列 opts 加 `prependMessages`；`dispatch()` 入口传 `buildForcedSelfReportPromptByType`；非流式/流式 task-done 构造 flashAssistantMsg（thinking block + text block 分开）+ framing；`peekTierStream` 累积 `flashThinkingAcc`/`flashThinkingSig`/`flashTextAcc`（peeking + passthrough + signature_delta 收集）+ 返回值扩展 `flashThinking`/`flashThinkingSignature`/`flashText` |
+| `src/escalate/anthropic-protocol.ts` | 修改 | `AnthropicContentBlock` 加 `signature?: string` 字段 |
+| `src/escalate/__tests__/dispatcher.spec.ts` | 修改 | 新增 3 个 forced pro takeover 测试 |
+
+**验证结果：**
+- type-check：0 错误
+- escalate 全套 7 文件 / 239 测试通过（原 236 + 新增 3），零回归
+
+**新增测试（3 个）：**
+- pre-request (non-stream)：pro body 末尾包含 forced-takeover framing message（`Forced takeover` + `用户指令的核心需求`）+ 客户端 tools 保留
+- task-done (non-stream)：pro body 包含 flash assistant msg（answer text）+ task-done framing（`Forced takeover` + `任务完成了吗`）+ 客户端 tools 保留
+- task-done (stream)：pro body 包含 flash think+text（累积）+ task-done framing + 客户端 tools 保留
+
 ## 总结
 
 **核心成果：**

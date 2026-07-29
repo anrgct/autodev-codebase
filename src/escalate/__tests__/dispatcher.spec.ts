@@ -2737,4 +2737,85 @@ describe('forced self-report mode', () => {
     expect(thinkingStopIdx).toBeLessThan(textStartIdx)
     expect(textStartIdx).toBeLessThan(toolUseStartIdx)
   })
+
+  // ---- forced pro takeover: framing messages verified ----
+
+  it('pre-request (non-stream): pro body ends with forced-takeover framing message', async () => {
+    queueResponse(anThrowResponse('pro answer'))
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: true }), fetchImpl: fetchMock as never })
+    await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], tools: [{ name: 'read_file', description: 'r', input_schema: { type: 'object', properties: {} } }] }, false, {})
+
+    const proBody = JSON.parse(captured[0].init.body!)
+    const lastMsg = proBody.messages[proBody.messages.length - 1]
+    expect(lastMsg.role).toBe('user')
+    expect(lastMsg.content).toContain('Forced takeover')
+    expect(lastMsg.content).toContain('用户指令的核心需求')
+    // Client tools preserved (not stripped like advisor mode)
+    expect(proBody.tools?.some((t: { name: string }) => t.name === 'read_file')).toBe(true)
+  })
+
+  it('task-done (non-stream): pro body includes flash assistant msg + task-done framing', async () => {
+    queueResponse(anThrowResponse('flash answer')) // flash, no tool_use
+    queueResponse(anThrowResponse('pro answer'))   // pro reanswer
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], tools: [{ name: 'read_file', description: 'r', input_schema: { type: 'object', properties: {} } }] }, false, {})
+
+    // captured[0] = flash, captured[1] = pro
+    const proBody = JSON.parse(captured[1].init.body!)
+    const msgs = proBody.messages
+    // Last message: task-done framing
+    const framing = msgs[msgs.length - 1]
+    expect(framing.content).toContain('Forced takeover')
+    expect(framing.content).toContain('任务完成了吗')
+    // Second-to-last: flash assistant message with the answer text
+    const flashMsg = msgs[msgs.length - 2]
+    expect(flashMsg.role).toBe('assistant')
+    const flashText = typeof flashMsg.content === 'string' ? flashMsg.content : JSON.stringify(flashMsg.content)
+    expect(flashText).toContain('flash answer')
+    // Client tools preserved
+    expect(proBody.tools?.some((t: { name: string }) => t.name === 'read_file')).toBe(true)
+  })
+
+  it('task-done (stream): pro body includes flash think+text + task-done framing', async () => {
+    const flashStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"flash think"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"flash text"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+      `event: message_delta\ndata: ${MSG_DELTA}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    const proStream = mkSseStream([
+      `event: message_start\ndata: ${MSG_START}\n\n`,
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pro answer"}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      `event: message_delta\ndata: ${MSG_DELTA}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    queueResponse(flashStream, { headers: { 'content-type': 'text/event-stream' } })
+    queueResponse(proStream, { headers: { 'content-type': 'text/event-stream' } })
+
+    const d = new EscalateDispatcher({ config: makeConfig({ forceAdvisor: 'task-done' }), fetchImpl: fetchMock as never })
+    const out = await d.dispatch({ messages: [{ role: 'user', content: 'hello' }], tools: [{ name: 'read_file', description: 'r', input_schema: { type: 'object', properties: {} } }], stream: true }, true, {})
+    await drainStream(out.body as ReadableStream<Uint8Array>)
+
+    // captured[0] = flash, captured[1] = pro
+    const proBody = JSON.parse(captured[1].init.body!)
+    const msgs = proBody.messages
+    // Last message: task-done framing
+    const framing = msgs[msgs.length - 1]
+    expect(framing.content).toContain('任务完成了吗')
+    // Second-to-last: flash assistant message with accumulated think + text
+    const flashMsg = msgs[msgs.length - 2]
+    expect(flashMsg.role).toBe('assistant')
+    const flashText = typeof flashMsg.content === 'string' ? flashMsg.content : JSON.stringify(flashMsg.content)
+    expect(flashText).toContain('flash think')
+    expect(flashText).toContain('flash text')
+    // Client tools preserved
+    expect(proBody.tools?.some((t: { name: string }) => t.name === 'read_file')).toBe(true)
+  })
 })

@@ -29,6 +29,8 @@ export interface AnthropicContentBlock {
   type: 'text' | 'thinking' | 'tool_use' | 'tool_result'
   text?: string
   thinking?: string
+  /** Anthropic extended thinking signature (required when sending a thinking block back). */
+  signature?: string
   id?: string
   name?: string
   input?: unknown
