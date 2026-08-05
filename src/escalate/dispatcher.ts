@@ -410,7 +410,7 @@ function buildForcedSelfReportPromptByType(
     'tool-count':
       'You are taking over mid-task. Re-evaluate whether the current direction is on track. Correct course if needed, or conclude the task if it is already complete.',
     'task-done':
-      'The flash model has given the answer above. Verify whether the task is truly complete. If complete, confirm concisely. If something is missing or wrong, fix it.',
+      'The flash model has given the answer above. Judge whether the task is truly complete based on the conversation context — do NOT repeat steps already done in the context to verify. If complete, confirm concisely. If something is missing or wrong, fix it.',
   }[type]
   return { role: 'user', content: `[Forced takeover — ${context} Task: ${question}. IMPORTANT: do NOT stop after merely answering the question — go on and execute the actual work with tool calls. Only give a final answer without tools when the task is genuinely complete. You have only ONE turn of control — after this turn the task is handed back to flash model. Before calling tools, briefly state your full plan so flash model can continue if needed.]` }
 }
