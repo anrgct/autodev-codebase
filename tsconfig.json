@@ -20,7 +20,8 @@
     "types": ["vitest/globals"]
   },
   "include": [
-    "src/**/*"
+    "src/**/*",
+    "src2/**/*"
   ],
   "exclude": [
     "vite.config.ts",

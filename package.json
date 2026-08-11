@@ -62,6 +62,7 @@
   "dependencies": {
     "@realtimex/node-llama-cpp": "0.163.0",
     "better-sqlite3": "^11.10.0",
+    "effect": "^3.22.1",
     "h3": "^1.15.11",
     "sqlite-vec": "^0.1.9",
     "tsx": "^4.20.3"
