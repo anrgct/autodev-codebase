@@ -33,33 +33,32 @@
 
 场景字母定义见 §3 验收矩阵。
 
-**任务文档拆分方案（5+2）**：
+**任务文档拆分方案（5+1）**：
 
-本重构按阶段垂直切分为 5 个主线 task doc，外加 2 个横切补充文档：
+本重构按阶段垂直切分为 5 个主线 task doc，外加 1 个横切补充文档：
 
 | 文档 | 范围 | 验收场景 | 状态 |
 |---|---|---|---|
 | [`260810-phase0-baseline-probe.md`](./260810-phase0-baseline-probe.md) | 阶段 0：基线与技术探针 | — | ✅ 已完成 |
-| [`260810-phase1-linear-kernel.md`](./260810-phase1-linear-kernel.md) | 阶段 1：线性 Kernel + 默认搜索 | A、B、D、F、G | 待开始 |
+| [`260810-phase1-linear-kernel.md`](./260810-phase1-linear-kernel.md) | 阶段 1：线性 Kernel + 默认搜索 | A、B、D、F、G | ✅ 已完成 |
 | [`260810-phase2-index-watch-decouple.md`](./260810-phase2-index-watch-decouple.md) | 阶段 2：索引监听解耦 | E | 待开始 |
 | [`260810-phase3-region.md`](./260810-phase3-region.md) | 阶段 3：Region（Loop/FanOut/SubPlan） | C | 待开始 |
 | [`260810-phase4-unified-code-analysis.md`](./260810-phase4-unified-code-analysis.md) | 阶段 4+5：统一代码分析 + 切换清理 | H、I、J | 待开始 |
-| [`260810-backend-migration-tracker.md`](./260810-backend-migration-tracker.md) | 补充：7 类后端迁移清单与进度 | — | 待开始 |
 | [`260810-contract-schema-registry.md`](./260810-contract-schema-registry.md) | 补充：契约注册表（按需） | — | 按需 |
 
 阶段 5"切换与清理"并入阶段 4 文档作为收尾章节，不单独成 doc。
 
-后端能力的迁移分布在多个阶段，避免"所有后端"这类含糊表述，逐类落地：
+后端能力的迁移分布在多个阶段，避免"所有后端"这类含糊表述，逐类落地。下表是后端迁移的**唯一进度记录**（原计划的独立 backend-migration-tracker 文档已取消，不单独成 doc）：
 
-| 后端能力 | 迁移阶段 | 说明 |
-|---|---|---|
-| Store 读路径 | 1 | 默认搜索 `retrieve.hybrid` 需要 |
-| EmbedQuery | 1 | 查询侧编码 |
-| Rerank | 1 | `hit.rerank` 步骤需要 |
-| Store 写路径 | 2 | `index.build` / `index.watch` 落库 |
-| EmbedIndex | 2 | 索引侧编码，含 late chunking |
-| Generate | 3 | 两跳 `summarize` / `rewrite`，阶段 4 摘要复用 |
-| CodeParse | 4 | outline / call 解析 |
+| 后端能力 | 迁移阶段 | 说明 | 状态 |
+|---|---|---|---|
+| Store 读路径 | 1 | 默认搜索 `retrieve.hybrid` 需要 | ✅ 已迁移（`src2/capability/backends/store-read.ts`） |
+| EmbedQuery | 1 | 查询侧编码 | ✅ 已迁移（`src2/capability/backends/embed-query.ts`） |
+| Rerank | 1 | `hit.rerank` 步骤需要 | ✅ 已迁移（`src2/capability/backends/rerank.ts`） |
+| Store 写路径 | 2 | `index.build` / `index.watch` 落库 | 待开始 |
+| EmbedIndex | 2 | 索引侧编码，含 late chunking | 待开始 |
+| Generate | 3 | 两跳 `summarize` / `rewrite`，阶段 4 摘要复用 | 待开始 |
+| CodeParse | 4 | outline / call 解析 | 待开始 |
 
 ---
 
@@ -82,7 +81,7 @@
 - 实现最小 patch：`remove/replace/insertAfter/setParams`；
 - 实现 Capability、Profile、BackendRegistry 与 ModelPool `noop/immediate`；
 - 迁移**查询侧**能力：EmbedQuery、Store 读路径、Rerank 后端；
-- 迁移默认 `search.default` Plan，含 `hit.rerank` 与 `hit.spanScore`（search 管线内的 span 打分步骤，**不是**独立 highlight Plan）；
+- 迁移默认 `search.default` Plan，含 `hit.rerank` 与 `hit.spanScore`（search 管线内的 span 打分步骤，**不是**独立 highlight Plan。实际落地：`hit.spanScore` 为骨架、默认不绑定，provider 迁移移至阶段 4，见 §3 场景 H 说明）；
 - 产出 RunReport 与 `--explain`；
 - 保留旧路径作对照（索引仍由旧 Orchestrator 构建，阶段 1 搜索读取其产出的索引），不要求兼容旧公共 API。
 
@@ -151,7 +150,7 @@
 | I | 大纲/调用共享底层 | Span + CodeParse/Generate Role + 同一 Kernel | 4 |
 | J | 跨领域串联 | SubPlanRegion + Span 契约 | 4 |
 
-场景 H 说明：搜索管线内的结果高亮步骤在阶段 1 落地，独立 `highlight.default` 命令封装在阶段 4 落地；两者复用同一实现这一点须待阶段 4 两侧齐备后才能整体验收，故最迟阶段记为 4。
+场景 H 说明：搜索管线内的结果高亮步骤在阶段 1 落地为骨架（`hit.spanScore` 默认不绑定），其 provider 迁移与独立 `highlight.default` 命令封装均在阶段 4 落地；两者复用同一实现这一点须待阶段 4 两侧齐备后才能整体验收，故最迟阶段记为 4。
 
 多变体并发检索（FanOutRegion）在阶段 3 交付并可通过配置运行，但 spec 未把它列为独立验收场景，故不占场景字母，仅作为阶段 3 的交付项与 CR-S08 覆盖。
 
