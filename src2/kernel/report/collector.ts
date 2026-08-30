@@ -1,0 +1,158 @@
+/**
+ * ReportCollector —— 累积运行期指标，生成 RunReport（设计 §10.1 / §10.2）
+ *
+ * ReportCollector 实现 StepRecorder（Fold 通过 FoldRuntime.recorder 调用），
+ * 累积 step timing、counts、control 事件。最终 toRunReport 生成结构化报告。
+ *
+ * 报告在成功、降级、失败、取消四种结果下都能生成（设计 §10.2）。
+ */
+import type { StepRecorder } from "../compiler/fold";
+import type { DomainError } from "../../probes/schema-proto";
+import type {
+  RunReport,
+  RunReportPatch,
+  RunReportBinding,
+  RunReportStep,
+  RunReportResources,
+  RunReportControl,
+  RunReportArtifact,
+  RunReportDistributions,
+  RunReportScoreBucket,
+  RunStatus,
+  RunReportError,
+} from "./run-report";
+
+export class ReportCollector implements StepRecorder {
+  private stepStartTimes = new Map<string, number>();
+  private stepTimings: RunReportStep[] = [];
+  private failedNodes: string[] = [];
+  private counts = { candidates: 0, hits: 0, deduped: 0, cacheSkipped: 0, failed: 0 };
+  private resources: RunReportResources = { modelLoads: 0, cacheHits: 0, evictions: 0, peakConcurrency: 0 };
+  private artifacts: RunReportArtifact[] = [];
+  private distributions: RunReportDistributions | undefined;
+
+  constructor(
+    private readonly planId: string,
+    private readonly planVersion: number,
+    private readonly planFingerprint: string | undefined,
+    private readonly patches: ReadonlyArray<RunReportPatch>,
+    private readonly bindings: ReadonlyArray<RunReportBinding>,
+  ) {}
+
+  // ── StepRecorder 实现 ──
+  stepStarted(nodeId: string): void {
+    this.stepStartTimes.set(nodeId, Date.now());
+  }
+  stepFinished(nodeId: string, durationMs: number, acquireMs?: number): void {
+    this.stepTimings.push({ nodeId, durationMs, acquireMs });
+    this.stepStartTimes.delete(nodeId);
+  }
+  stepFailed(nodeId: string, error: DomainError): void {
+    this.failedNodes.push(nodeId);
+    this.counts.failed += 1;
+    this.stepStartTimes.delete(nodeId);
+  }
+
+  // ── 业务步骤主动报告 counts（ops 步骤调用）──
+  recordCandidates(n: number): void {
+    this.counts.candidates += n;
+  }
+  recordHits(n: number): void {
+    this.counts.hits += n;
+  }
+  recordDeduped(n: number): void {
+    this.counts.deduped += n;
+  }
+
+  /**
+   * 从最终 HitSet 投影 counts 与 distributions（Surface 成功路径调用）。
+   * 这是 HitSet.stats 与 Hit.scoreKind 的设计消费者（设计 §10.2 counts/distributions）。
+   */
+  recordFinalHitset(hitset: {
+    readonly hits: ReadonlyArray<{ readonly score: number; readonly scoreKind: string }>;
+    readonly stats: { readonly candidates: number; readonly deduped: number };
+  }): void {
+    this.counts.candidates += hitset.stats.candidates;
+    this.counts.hits += hitset.hits.length;
+    this.counts.deduped += hitset.stats.deduped;
+    this.distributions = { byScoreKind: bucketByScoreKind(hitset.hits) };
+  }
+
+  // ── ModelPool 统计注入 ──
+  setResources(r: Partial<RunReportResources>): void {
+    this.resources = { ...this.resources, ...r };
+  }
+
+  recordArtifact(a: RunReportArtifact): void {
+    this.artifacts.push(a);
+  }
+
+  /** 生成最终 RunReport */
+  toRunReport(args: {
+    runId: string;
+    startedAt: number;
+    durationMs: number;
+    status: RunStatus;
+    error?: RunReportError;
+    control?: Partial<RunReportControl>;
+  }): RunReport {
+    return {
+      runId: args.runId,
+      planId: this.planId,
+      planVersion: this.planVersion,
+      planFingerprint: this.planFingerprint,
+      startedAt: args.startedAt,
+      durationMs: args.durationMs,
+      status: args.status,
+      counts: { ...this.counts },
+      distributions: this.distributions,
+      patches: [...this.patches],
+      bindings: [...this.bindings],
+      steps: [...this.stepTimings],
+      resources: { ...this.resources },
+      control: {
+        degraded: this.counts.failed > 0 || (args.control?.degraded ?? false),
+        cancelled: args.status === "cancelled",
+        terminated: args.control?.terminated,
+        budgetConsumed: args.control?.budgetConsumed,
+      },
+      artifacts: [...this.artifacts],
+      error: args.error,
+    };
+  }
+}
+
+/** 按 scoreKind 聚合分数分布（count/min/max/mean） */
+function bucketByScoreKind(
+  hits: ReadonlyArray<{ readonly score: number; readonly scoreKind: string }>,
+): RunReportScoreBucket[] {
+  const scoresByKind = new Map<string, number[]>();
+  for (const h of hits) {
+    const arr = scoresByKind.get(h.scoreKind);
+    if (arr) arr.push(h.score);
+    else scoresByKind.set(h.scoreKind, [h.score]);
+  }
+  return [...scoresByKind.entries()].map(([scoreKind, scores]) => ({
+    scoreKind,
+    count: scores.length,
+    min: Math.min(...scores),
+    max: Math.max(...scores),
+    mean: scores.reduce((a, b) => a + b, 0) / scores.length,
+  }));
+}
+
+export function makeReportCollector(args: {
+  planId: string;
+  planVersion: number;
+  planFingerprint?: string;
+  patches?: ReadonlyArray<RunReportPatch>;
+  bindings?: ReadonlyArray<RunReportBinding>;
+}): ReportCollector {
+  return new ReportCollector(
+    args.planId,
+    args.planVersion,
+    args.planFingerprint,
+    args.patches ?? [],
+    args.bindings ?? [],
+  );
+}

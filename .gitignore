@@ -84,3 +84,5 @@ musique-recall-*.json
 
 # Symlinked submodules
 vendor/link/
+
+tmp/

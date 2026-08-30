@@ -12,6 +12,7 @@ import { createCallCommand } from './commands/call';
 import { createCacheCommand } from './commands/cache';
 import { createHighlightCommand } from './commands/highlight';
 import { createEscalateCommand } from './commands/escalate';
+import { createSearch2Command } from '../src2/surfaces/cli-search2';
 import { writeSync } from 'fs';
 
 // ============================================================================
@@ -49,6 +50,7 @@ async function main(): Promise<void> {
   program.addCommand(createCacheCommand());
   program.addCommand(createHighlightCommand());
   program.addCommand(createEscalateCommand());
+  program.addCommand(createSearch2Command());
 
   // Parse arguments
   await program.parseAsync(process.argv);
