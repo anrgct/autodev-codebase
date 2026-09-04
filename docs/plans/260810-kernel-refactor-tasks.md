@@ -42,7 +42,7 @@
 | [`260810-phase0-baseline-probe.md`](./260810-phase0-baseline-probe.md) | 阶段 0：基线与技术探针 | — | ✅ 已完成 |
 | [`260810-phase1-linear-kernel.md`](./260810-phase1-linear-kernel.md) | 阶段 1：线性 Kernel + 默认搜索 | A、B、D、F、G | ✅ 已完成 |
 | [`260810-phase2-index-watch-decouple.md`](./260810-phase2-index-watch-decouple.md) | 阶段 2：索引监听解耦 | E | ✅ 已完成 |
-| [`YYMMDD-phase3-region.md`](./YYMMDD-phase3-region.md) | 阶段 3：Region（Loop/FanOut/SubPlan） | C | 待开始 |
+| [`260904-phase3-region.md`](./260904-phase3-region.md) | 阶段 3：Region（Loop/FanOut/SubPlan） | C | 📋 文档就绪（待实施） |
 | [`YYMMDD-phase4-unified-code-analysis.md`](./YYMMDD-phase4-unified-code-analysis.md) | 阶段 4+5：统一代码分析 + 切换清理 | H、I、J | 待开始 |
 | [`YYMMDD-contract-schema-registry.md`](./YYMMDD-contract-schema-registry.md) | 补充：契约注册表（按需） | — | 按需 |
 
