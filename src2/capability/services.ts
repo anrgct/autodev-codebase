@@ -69,6 +69,81 @@ export class SpanScoreService extends Context.Tag("SpanScoreService")<
 >() {}
 
 // ─────────────────────────────────────────────────────────────────────────────
+// EmbedIndex：索引侧嵌入（阶段 2；大 batch、文档输入模板、late chunking 分组）
+// ─────────────────────────────────────────────────────────────────────────────
+export interface EmbedIndexBatchResult {
+  /** 与输入文本一一对应的向量（顺序稳定，设计 §15.2 契约测试覆盖） */
+  readonly embeddings: ReadonlyArray<ReadonlyArray<number>>;
+}
+export class EmbedIndexService extends Context.Tag("EmbedIndexService")<
+  EmbedIndexService,
+  {
+    /**
+     * 对一批文本生成嵌入（顺序稳定）。
+     *
+     * late-chunking 语义（jina）：texts 必须是同一文件的全部 chunk 文本，
+     * 后端内部拼接为单次前向 + per-chunk 池化——调用方（index.embed pipe）
+     * 负责按文件分组后调用（迁移自旧 scanner 的 per-file dispatch）。
+     */
+    readonly embedTexts: (
+      texts: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<ReadonlyArray<number>>, DomainError>;
+    /** 对一批 chunk 应用文档输入模板后嵌入（模板语义见 embed-index.ts） */
+    readonly embedChunks: (
+      chunks: ReadonlyArray<import("../contracts/chunk").Chunk>,
+    ) => Effect.Effect<ReadonlyArray<ReadonlyArray<number>>, DomainError>;
+    /** 池化模式（pipe 据此选择分组策略：late-chunking 按文件，其他攒批） */
+    readonly poolingMode: "late-chunking" | "last-token" | "mean" | "qr-weighted";
+    /** 归因指纹（RunReport 数据血缘） */
+    readonly fingerprint: string;
+    /** warmup 探测到的维度（store-write 建表对账用） */
+    readonly dimension: number;
+    /** 建议批大小（旧 optimalBatchSize；embed pipe 的 batchSize 缺省值） */
+    readonly suggestedBatchSize: number;
+  }
+>() {}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// StoreWrite：向量库写路径（阶段 2；写冻结格式，P2-D2）
+// ─────────────────────────────────────────────────────────────────────────────
+/** 写入点（迁移自旧 PointStruct 的写路径字段子集，upsert 实际消费的字段） */
+export interface StoreWritePoint {
+  /** 稳定 ID（uuidv5(segmentHash, NS)，ID 方案冻结见 store-write.ts） */
+  readonly id: string;
+  readonly vector: ReadonlyArray<number>;
+  readonly filePath: string;
+  readonly codeChunk: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly segmentHash: string;
+}
+export class StoreWriteService extends Context.Tag("StoreWriteService")<
+  StoreWriteService,
+  {
+    /** 批量 upsert（事务；changed 文件先删后插由调用方在文件首 chunk 时触发 deletePointsByFilePath） */
+    readonly upsertPoints: (
+      points: ReadonlyArray<StoreWritePoint>,
+    ) => Effect.Effect<number, DomainError>;
+    /** 删除一个文件的全部点（changed 重写前 / removed 事件） */
+    readonly deletePointsByFilePath: (filePath: string) => Effect.Effect<void, DomainError>;
+    /** 清空集合（complete 重置为 0） */
+    readonly clearCollection: () => Effect.Effect<void, DomainError>;
+    /** 标记索引完成（complete=1 + completed_at + 维度，设计 §12.4 Store 元数据） */
+    readonly markComplete: () => Effect.Effect<void, DomainError>;
+    /** 标记索引进行中（complete=0 + started_at） */
+    readonly markIncomplete: () => Effect.Effect<void, DomainError>;
+    /** 上次索引时各文件的指纹（增量判断；key 为 relPath，与旧 CacheManager 缓存互通） */
+    readonly getFileHashes: () => Effect.Effect<Readonly<Record<string, string>>, DomainError>;
+    /** upsert 成功后更新文件指纹（内存态；persist 落盘） */
+    readonly updateFileHash: (relPath: string, hash: string) => Effect.Effect<void, DomainError>;
+    /** removed 事件处理后删除指纹 */
+    readonly deleteFileHash: (relPath: string) => Effect.Effect<void, DomainError>;
+    /** 持久化指纹缓存（run 结束时由 store 终结步骤调用） */
+    readonly persistFileHashes: () => Effect.Effect<void, DomainError>;
+  }
+>() {}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // StoreRead：向量库读查询（无模型角色，进程级 sqlite 连接）
 // ─────────────────────────────────────────────────────────────────────────────
 export interface StoreSearchOptions {

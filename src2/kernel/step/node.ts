@@ -6,7 +6,7 @@
  *
  * 阶段 1 字段 reads 恒为空（设计 §5.5/D20）；bindings 占位为可选。
  */
-import type { OnFailure } from "./api";
+import type { OnFailure, StepMode } from "./api";
 import type { Role } from "../../capability/roles";
 
 /** 契约标签（运行期比较用，D12 精确相等） */
@@ -26,6 +26,8 @@ export interface StepNode {
   readonly id: string;
   /** StepRegistry 中的实现标识 */
   readonly kind: string;
+  /** 声明种类：step（单值）或 pipe（流式，设计 §4.3.1；阶段 2 起） */
+  readonly mode: StepMode;
   /** 输入契约标签（从 StepDeclaration.input 投影） */
   readonly input: ContractLabel;
   /** 输出契约标签（从 StepDeclaration.output 投影） */
@@ -57,6 +59,7 @@ export function makeStepNode(
   id: string,
   decl: {
     kind: string;
+    mode?: StepMode;
     input: ContractLabel;
     output: ContractLabel;
     requires: ReadonlyArray<Role>;
@@ -73,6 +76,7 @@ export function makeStepNode(
   return {
     id,
     kind: decl.kind,
+    mode: decl.mode ?? "step",
     input: decl.input,
     output: decl.output,
     params: overrides.params,

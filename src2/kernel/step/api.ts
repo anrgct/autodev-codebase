@@ -10,13 +10,15 @@
  * 步骤只读取输入、已验证参数、声明过的 RunFacts 和注入的能力服务。
  * 它不能读取全局配置、自行决定全局并发、访问 ModelPool 或管理资源（设计 §4.3 / D9）。
  *
- * Pipe 是 Step 的流式兄弟（设计 §4.3.1），阶段 1 只固定类型，不实现步骤；
- * 融合与背压语义随索引领域在阶段 2 落地。
+ * Pipe 是 Step 的流式兄弟（设计 §4.3.1）：消费 Stream 产出 Stream，相邻 Pipe
+ * 在 Fold 中融合（不在中间物化）；单值 ↔ Stream 必须经显式转换节点
+ * （collect / fromIterable，见 ops/util）。阶段 2 落地融合与 lease 全程
+ * 作用域语义（P2-D1）。
  */
-import type { Effect } from "effect";
-import type { Stream } from "effect";
+import type { Effect, Stream } from "effect";
 import type * as Schema from "effect/Schema";
 import type { ContractDef } from "../../contracts/contract";
+import type { StreamOf } from "../../contracts/stream";
 import type { RunFacts } from "../../contracts/runfacts";
 import type { DomainError } from "../../probes/schema-proto";
 import type { Role } from "../../capability/roles";
@@ -42,12 +44,15 @@ export type StepFn<In, Out, P, R> = (
   facts: RunFacts,
 ) => Effect.Effect<Out, DomainError, R>;
 
-/** Pipe 函数签名（设计 §4.3.1，阶段 1 占位） */
+/** Pipe 函数签名（设计 §4.3.1；流→流，输入输出均为 Stream） */
 export type PipeFn<In, Out, P, R> = (
   input: Stream.Stream<In, DomainError, R>,
   params: P,
   facts: RunFacts,
 ) => Stream.Stream<Out, DomainError, R>;
+
+/** 声明种类：step（单值）或 pipe（流式，设计 §4.3.1） */
+export type StepMode = "step" | "pipe";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // StepDeclaration：步骤的完整声明（注册到 StepRegistry）
@@ -70,8 +75,38 @@ export interface StepDeclaration<In = unknown, Out = unknown, P = unknown, R = n
   readonly emits: ReadonlyArray<string>;
   /** 模板中是否默认禁止 remove/replace */
   readonly defaultPinned: boolean;
+  /** 声明种类（阶段 2 起区分单值/流式；缺省 "step" 保持阶段 1 声明兼容） */
+  readonly mode?: StepMode;
   readonly run: StepFn<In, Out, P, R>;
 }
 
-/** 擦除泛型的声明类型（StepRegistry 存储用） */
-export type AnyStepDeclaration = StepDeclaration<any, any, any, any>;
+/**
+ * PipeDeclaration —— 流式步骤声明（设计 §4.3.1 / D18）。
+ *
+ * 泛型 In/Out 是元素类型；input/output 契约必须是流种类
+ * （ContractDef<StreamOf<In>>，由 streamOf() 构造）。PlanCompiler 校验
+ * mode==="pipe" 的声明两端都是 `.stream` 契约。
+ *
+ * 独立接口而非 extends StepDeclaration（run 签名不同：消费 Stream 产出 Stream）；
+ * 两者经 AnyStepDeclaration union 进入 StepRegistry。builder 的 .pipe() 只接受
+ * 本类型，接错 tsc 报错（设计 §2.6）。
+ */
+export interface PipeDeclaration<In = unknown, Out = unknown, P = unknown, R = never> {
+  readonly kind: string;
+  readonly mode: "pipe";
+  readonly input: ContractDef<StreamOf<In>>;
+  readonly output: ContractDef<StreamOf<Out>>;
+  readonly params: StepParams<P>;
+  readonly requires: ReadonlyArray<Role>;
+  readonly onFailure: OnFailure;
+  readonly emits: ReadonlyArray<string>;
+  readonly defaultPinned: boolean;
+  /** 方法语法（非箭头属性）：利用参数双变让具体声明可赋值给 any 擦除型 */
+  run(input: Stream.Stream<In, DomainError, R>, params: P, facts: RunFacts): Stream.Stream<Out, DomainError, R>;
+}
+
+/** 擦除泛型的声明类型（StepRegistry 存储用；单值 + 流式 union） */
+export type AnyStepDeclaration = StepDeclaration<any, any, any, any> | PipeDeclaration<any, any, any,any>;
+
+/** 擦除泛型的 pipe 声明类型 */
+export type AnyPipeDeclaration = PipeDeclaration<any, any, any, any>;

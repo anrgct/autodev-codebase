@@ -62,6 +62,12 @@ export const RunReportStep = Schema.Struct({
   durationMs: Schema.Number,
   /** 能力租约获取（含模型加载）耗时；无角色需求的步骤为 undefined */
   acquireMs: Schema.optional(Schema.Number),
+  /** 流式节点处理的元素数（阶段 2，设计 §4.3.1 聚合计数；单值步骤缺省） */
+  elements: Schema.optional(Schema.Number),
+  /** 流式节点的前 N 个元素采样（设计 §4.3.1：逐元素 provenance 必须采样，不逐条累积） */
+  samples: Schema.optional(Schema.Array(Schema.String)),
+  /** 节点种类（step / pipe；阶段 2 起流式节点标记 pipe） */
+  mode: Schema.optional(Schema.String),
 });
 export type RunReportStep = Schema.Schema.Type<typeof RunReportStep>;
 

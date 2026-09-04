@@ -5,6 +5,7 @@
  * 新代码不依赖 IPlatformDependencies（设计 §2.7 / §14.1）。
  * 平台副作用（sqlite 打开、模型加载）只在 Backend 和明确边界出现。
  */
+import { Effect } from "effect";
 import type { IEmbedder } from "../../../src/code-index/interfaces/embedder";
 import { makeStepRegistry, type StepRegistry } from "../../kernel/step/registry";
 import { makeBackendRegistry, type BackendRegistry } from "../../capability/registry";
@@ -14,6 +15,8 @@ import { Roles } from "../../capability/roles";
 import { makeEmbedQueryFactory } from "../../capability/backends/embed-query";
 import { makeRerankLlamacppFactory } from "../../capability/backends/rerank";
 import { makeStoreReadFactory } from "../../capability/backends/store-read";
+import { makeEmbedIndexFactory } from "../../capability/backends/embed-index";
+import { makeStoreWriteFactory, type LoadedStoreWrite } from "../../capability/backends/store-write";
 import {
   queryParseStep,
   queryTemplateStep,
@@ -23,6 +26,10 @@ import {
   hitSpanScoreStep,
   resultAssembleStep,
 } from "../../ops";
+import { enumerateStep, watchStep, pruneStep } from "../../ops/corpus";
+import { parseStep, embedStep, storeStep, markCompleteStep } from "../../ops/index-ops";
+import { collectStepFor, fromIterableStepFor } from "../../ops/util";
+import { CHUNK_BATCH, EMBEDDED_CHUNK_BATCH, FILE_EVENT } from "../../contracts/contract";
 
 export interface AppLayer {
   readonly registry: StepRegistry;
@@ -104,4 +111,92 @@ export function makeAppLayer(args: {
   profileTable.bind({ name: "store.read.default", role: Roles.StoreRead, backend: storeId });
 
   return { registry, backendRegistry, profileTable, modelPool };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 阶段 2：索引侧 AppLayer（EmbedIndex + StoreWrite + corpus/index ops）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 注册全部阶段 2 索引侧步骤（含转换节点） */
+export function makeIndexStepRegistry(): StepRegistry {
+  const r = makeStepRegistry();
+  r.registerAll([
+    enumerateStep,
+    watchStep,
+    pruneStep,
+    parseStep,
+    embedStep,
+    storeStep,
+    markCompleteStep,
+    collectStepFor("util.collect.fileevent", FILE_EVENT),
+    fromIterableStepFor("util.fromIterable.fileevent", FILE_EVENT),
+    collectStepFor("util.collect.chunk-batch", CHUNK_BATCH),
+    fromIterableStepFor("util.fromIterable.chunk-batch", CHUNK_BATCH),
+    collectStepFor("util.collect.embedded-chunk-batch", EMBEDDED_CHUNK_BATCH),
+    fromIterableStepFor("util.fromIterable.embedded-chunk-batch", EMBEDDED_CHUNK_BATCH),
+  ]);
+  return r;
+}
+
+export interface IndexAppLayer {
+  readonly registry: StepRegistry;
+  readonly backendRegistry: BackendRegistry;
+  readonly profileTable: ProfileTable;
+  readonly modelPool: ModelPool;
+  /** StoreWrite 服务实例（Surface 直接构造进 FoldRuntime.storeWrite） */
+  readonly storeWrite: LoadedStoreWrite;
+}
+
+export interface EmbedIndexBackendConfig {
+  readonly backendId: string;
+  readonly createEmbedder: () => IEmbedder;
+  readonly deviceClass?: "local" | "remote";
+}
+
+/**
+ * 构建索引侧 AppLayer（EmbedIndex 走 ModelPool；StoreWrite 是进程级服务）。
+ * storeWrite 实例由本函数 load 并返回，Surface 负责在 run 结束后 close。
+ */
+export async function makeIndexAppLayer(args: {
+  embedder: EmbedIndexBackendConfig;
+  dbPath: string;
+  workspacePath: string;
+  provider: string;
+  modelId: string;
+}): Promise<IndexAppLayer> {
+  const registry = makeIndexStepRegistry();
+  const backendRegistry = makeBackendRegistry();
+  const profileTable = makeProfileTable();
+  const modelPool = makeModelPool("immediate");
+
+  backendRegistry.register(
+    makeEmbedIndexFactory({
+      backendId: args.embedder.backendId,
+      createEmbedder: args.embedder.createEmbedder,
+      deviceClass: args.embedder.deviceClass,
+    }),
+  );
+  profileTable.bind({
+    name: "embed.index.default",
+    role: Roles.EmbedIndex,
+    backend: args.embedder.backendId,
+  });
+
+  const storeId = "store.write.sqlite";
+  const storeFactory = makeStoreWriteFactory({
+    backendId: storeId,
+    dbPath: args.dbPath,
+    workspacePath: args.workspacePath,
+    provider: args.provider,
+    modelId: args.modelId,
+  });
+  backendRegistry.register(storeFactory);
+  profileTable.bind({ name: "store.write.default", role: Roles.StoreWrite, backend: storeId });
+
+  // StoreWrite 不走 ModelPool（无模型资源），Surface 直接 load 后注入 FoldRuntime
+  const storeWrite = (await Effect.runPromise(storeFactory.load(
+    profileTable.resolve(Roles.StoreWrite),
+  ))) as LoadedStoreWrite;
+
+  return { registry, backendRegistry, profileTable, modelPool, storeWrite };
 }

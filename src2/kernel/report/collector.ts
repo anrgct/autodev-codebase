@@ -30,6 +30,9 @@ export class ReportCollector implements StepRecorder {
   private resources: RunReportResources = { modelLoads: 0, cacheHits: 0, evictions: 0, peakConcurrency: 0 };
   private artifacts: RunReportArtifact[] = [];
   private distributions: RunReportDistributions | undefined;
+  /** 流式节点的聚合计数与采样（阶段 2，设计 §4.3.1：只做聚合计数 + 采样） */
+  private streamCounts = new Map<string, { count: number; samples: string[]; mode: "pipe" | "step" }>();
+  private static readonly SAMPLE_LIMIT = 5;
 
   constructor(
     private readonly planId: string,
@@ -51,6 +54,19 @@ export class ReportCollector implements StepRecorder {
     this.failedNodes.push(nodeId);
     this.counts.failed += 1;
     this.stepStartTimes.delete(nodeId);
+  }
+
+  /** 流式节点元素计数（kernel 统一 tap 调用；采样前 SAMPLE_LIMIT 个） */
+  streamElement(nodeId: string, elem: unknown, mode: "pipe" | "step" = "pipe"): void {
+    let entry = this.streamCounts.get(nodeId);
+    if (!entry) {
+      entry = { count: 0, samples: [], mode };
+      this.streamCounts.set(nodeId, entry);
+    }
+    entry.count += 1;
+    if (entry.samples.length < ReportCollector.SAMPLE_LIMIT) {
+      entry.samples.push(summarizeElement(elem));
+    }
   }
 
   // ── 业务步骤主动报告 counts（ops 步骤调用）──
@@ -108,7 +124,10 @@ export class ReportCollector implements StepRecorder {
       distributions: this.distributions,
       patches: [...this.patches],
       bindings: [...this.bindings],
-      steps: [...this.stepTimings],
+      steps: this.stepTimings.map((s) => {
+        const sc = this.streamCounts.get(s.nodeId);
+        return sc ? { ...s, elements: sc.count, samples: sc.samples, mode: sc.mode } : s;
+      }),
       resources: { ...this.resources },
       control: {
         degraded: this.counts.failed > 0 || (args.control?.degraded ?? false),
@@ -139,6 +158,45 @@ function bucketByScoreKind(
     max: Math.max(...scores),
     mean: scores.reduce((a, b) => a + b, 0) / scores.length,
   }));
+}
+
+/** 流元素采样摘要（不落盘完整内容，设计 §10.3 默认只记录元数据） */
+function summarizeElement(elem: unknown): string {
+  if (elem === null || elem === undefined) return String(elem);
+  if (typeof elem !== "object") return truncate(String(elem));
+  const e = elem as Record<string, any>;
+  // FileEvent：added/changed/removed + 路径
+  if (e["source"]?.relPath !== undefined && e["change"] !== undefined) {
+    return `${e["change"]} ${e["source"].relPath}`;
+  }
+  // EmbeddedChunkBatch：文件批 + chunk 数 + 维度
+  if (e["batch"]?.source?.relPath !== undefined) {
+    const b = e["batch"];
+    const dim = e["embeddings"]?.[0]?.length;
+    return `file-batch ${b.source.relPath} chunks=${b.chunks?.length ?? 0}${dim ? ` dim=${dim}` : ""}`;
+  }
+  // ChunkBatch：文件批 + chunk 数
+  if (e["chunks"] !== undefined && e["source"]?.relPath !== undefined) {
+    return `file-batch ${e["source"].relPath} chunks=${e["chunks"].length}`;
+  }
+  // EmbeddedChunk：chunk 路径 + 行区间
+  if (e["chunk"]?.span?.source?.relPath !== undefined) {
+    const sp = e["chunk"].span;
+    return `chunk ${sp.source.relPath}:${sp.startLine}-${sp.endLine} dim=${e["embedding"]?.length ?? "?"}`;
+  }
+  // Chunk：路径 + 行区间
+  if (e["span"]?.source?.relPath !== undefined) {
+    return `chunk ${e["span"].source.relPath}:${e["span"].startLine}-${e["span"].endLine}`;
+  }
+  try {
+    return truncate(JSON.stringify(elem));
+  } catch {
+    return "[unserializable]";
+  }
+}
+
+function truncate(s: string): string {
+  return s.length > 120 ? `${s.slice(0, 117)}...` : s;
 }
 
 export function makeReportCollector(args: {

@@ -41,7 +41,7 @@
 |---|---|---|---|
 | [`260810-phase0-baseline-probe.md`](./260810-phase0-baseline-probe.md) | 阶段 0：基线与技术探针 | — | ✅ 已完成 |
 | [`260810-phase1-linear-kernel.md`](./260810-phase1-linear-kernel.md) | 阶段 1：线性 Kernel + 默认搜索 | A、B、D、F、G | ✅ 已完成 |
-| [`260810-phase2-index-watch-decouple.md`](./260810-phase2-index-watch-decouple.md) | 阶段 2：索引监听解耦 | E | 待开始 |
+| [`260810-phase2-index-watch-decouple.md`](./260810-phase2-index-watch-decouple.md) | 阶段 2：索引监听解耦 | E | ✅ 已完成 |
 | [`260810-phase3-region.md`](./260810-phase3-region.md) | 阶段 3：Region（Loop/FanOut/SubPlan） | C | 待开始 |
 | [`260810-phase4-unified-code-analysis.md`](./260810-phase4-unified-code-analysis.md) | 阶段 4+5：统一代码分析 + 切换清理 | H、I、J | 待开始 |
 | [`260810-contract-schema-registry.md`](./260810-contract-schema-registry.md) | 补充：契约注册表（按需） | — | 按需 |
@@ -55,8 +55,8 @@
 | Store 读路径 | 1 | 默认搜索 `retrieve.hybrid` 需要 | ✅ 已迁移（`src2/capability/backends/store-read.ts`） |
 | EmbedQuery | 1 | 查询侧编码 | ✅ 已迁移（`src2/capability/backends/embed-query.ts`） |
 | Rerank | 1 | `hit.rerank` 步骤需要 | ✅ 已迁移（`src2/capability/backends/rerank.ts`） |
-| Store 写路径 | 2 | `index.build` / `index.watch` 落库 | 待开始 |
-| EmbedIndex | 2 | 索引侧编码，含 late chunking | 待开始 |
+| Store 写路径 | 2 | `index.build` / `index.watch` 落库 | ✅ 已迁移（`src2/capability/backends/store-write.ts`，冻结格式与旧 writer 双向交替写兼容） |
+| EmbedIndex | 2 | 索引侧编码，含 late chunking | ✅ 已迁移（`src2/capability/backends/embed-index.ts`；批语义=文件，见 phase2 P2-D3） |
 | Generate | 3 | 两跳 `summarize` / `rewrite`，阶段 4 摘要复用 | 待开始 |
 | CodeParse | 4 | outline / call 解析 | 待开始 |
 

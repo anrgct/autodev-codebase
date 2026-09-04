@@ -6,3 +6,6 @@
 export { queryParseStep, queryTemplateStep, queryEmbedStep } from "./query";
 export { retrieveHybridStep } from "./retrieve";
 export { hitRerankStep, hitSpanScoreStep, resultAssembleStep } from "./hit";
+export { enumerateStep, watchStep, pruneStep } from "./corpus";
+export { parseStep, embedStep, storeStep, markCompleteStep } from "./index-ops";
+export { collectStepFor, fromIterableStepFor } from "./util";

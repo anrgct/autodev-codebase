@@ -13,6 +13,7 @@ import { createCacheCommand } from './commands/cache';
 import { createHighlightCommand } from './commands/highlight';
 import { createEscalateCommand } from './commands/escalate';
 import { createSearch2Command } from '../src2/surfaces/cli-search2';
+import { createIndex2Command } from '../src2/surfaces/cli-index2';
 import { writeSync } from 'fs';
 
 // ============================================================================
@@ -51,6 +52,7 @@ async function main(): Promise<void> {
   program.addCommand(createHighlightCommand());
   program.addCommand(createEscalateCommand());
   program.addCommand(createSearch2Command());
+  program.addCommand(createIndex2Command());
 
   // Parse arguments
   await program.parseAsync(process.argv);

@@ -17,6 +17,7 @@
 import { Schema } from "effect";
 import { ContractViolation } from "../../probes/schema-proto";
 import { isCompatible, contractLabel, type ContractRef } from "../../contracts/contract";
+import { isStreamContractId } from "../../contracts/stream";
 import { applyPatches } from "../patch/apply";
 import type { PlanPatch } from "../patch/schema";
 import type { Plan } from "../plan/plan";
@@ -76,6 +77,8 @@ export function compilePlan(
     // 节点标签与声明标签一致（防止 patch 创建的节点契约漂移）
     assertLabelEqual(node.input, decl.input, node.id, "input");
     assertLabelEqual(node.output, decl.output, node.id, "output");
+    // 节点 mode 与声明 mode 一致 + pipe 形状校验（阶段 2，设计 §4.3.1/D18）
+    assertModeConsistent(node, decl);
     // reads 为空（阶段 1，设计 §5.5/D20）
     if (node.reads.length > 0) {
       throw new ContractViolation({
@@ -134,6 +137,47 @@ function assertLabelEqual(
       phase: "compile",
       contractId: nodeLabel.contractId,
     });
+  }
+}
+
+/**
+ * mode 一致性与 pipe 形状校验（阶段 2，设计 §4.3.1/D18）：
+ *   - node.mode 必须与声明 mode（缺省 "step"）一致；
+ *   - pipe 声明两端契约必须是流种类（`.stream` 后缀）；
+ *   - step 声明两端不能是流种类（流↔单值转换经 collect/fromIterable 节点表达，
+ *     它们本身是 mode="step"、一端为流契约的声明，不受此约束）。
+ */
+function assertModeConsistent(node: StepNode, decl: AnyStepDeclaration): void {
+  const declMode = decl.mode ?? "step";
+  if (node.mode !== declMode) {
+    throw new ContractViolation({
+      message: `node "${node.id}" mode "${node.mode}" != declaration mode "${declMode}"`,
+      phase: "compile",
+      contractId: node.kind,
+    });
+  }
+  if (declMode === "pipe") {
+    if (!isStreamContractId(node.input.contractId) || !isStreamContractId(node.output.contractId)) {
+      throw new ContractViolation({
+        message: `pipe node "${node.id}" must have stream contracts on both ends ` +
+          `(input ${contractLabel(node.input)}, output ${contractLabel(node.output)})`,
+        phase: "compile",
+        contractId: node.kind,
+      });
+    }
+  } else {
+    // step 声明两端不能同时为流：流→流必须用 pipe（否则 Fold 会将其当作
+    // 单值步骤执行，lease 退化为 per-step 作用域，违反 P2-D1）。
+    // 单端为流是合法的（源头/终结/转换节点）。
+    if (isStreamContractId(node.input.contractId) && isStreamContractId(node.output.contractId)) {
+      throw new ContractViolation({
+        message: `step node "${node.id}" has stream contracts on both ends ` +
+          `(input ${contractLabel(node.input)}, output ${contractLabel(node.output)}); ` +
+          `declare it as a pipe`,
+        phase: "compile",
+        contractId: node.kind,
+      });
+    }
   }
 }
 

@@ -74,6 +74,9 @@ import { Schema as S } from "effect";
 import { QuerySpec } from "./query";
 import { VectorBatch } from "./vector";
 import { HitSet } from "./hit";
+import { FileEvent } from "./fileevent";
+import { Chunk, EmbeddedChunk, ChunkBatch, EmbeddedChunkBatch } from "./chunk";
+import { STREAM_SUFFIX, type StreamOf } from "./stream";
 
 /** Surface 搜索输入（Plan 的 input 契约） */
 export const SearchInput = S.Struct({
@@ -107,3 +110,93 @@ export const HIT_SET: ContractDef<HitSet> = {
   version: 1,
   schema: HitSet,
 };
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 阶段 2 契约实例（索引与监听领域，设计 §12.4 / D18）
+//
+// index.build / index.watch 的契约链（元素级）：
+//   index.input → fileevent.stream → fileevent.stream → chunk.stream
+//   (enumerate)     (prune)             (parse 1:N)       (embed)
+//     → embedded.chunk.stream → index.summary → index.summary
+//     (store 终结)               (markComplete)
+//
+// streamOf(inner) 生成流契约：contractId 加 `.stream` 后缀，与元素契约
+// 精确不相等（D12），单值与流之间必须经 collect / fromIterable 显式转换。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 索引 Surface 输入（workspace + 运行参数） */
+export const IndexInput = S.Struct({
+  workspacePath: S.String,
+  /** 工作区标识（进 SourceRef.workspaceId） */
+  workspaceId: S.optional(S.String),
+  /** 强制全量重建（忽略指纹缓存） */
+  force: S.optional(S.Boolean),
+});
+export type IndexInput = S.Schema.Type<typeof IndexInput>;
+
+export const INDEX_INPUT: ContractDef<IndexInput> = {
+  contractId: "index.input",
+  version: 1,
+  schema: IndexInput,
+};
+
+/** 索引运行摘要（store 终结输出，markComplete 透传） */
+export const IndexSummary = S.Struct({
+  filesIndexed: S.Number,
+  filesSkipped: S.Number,
+  filesRemoved: S.Number,
+  chunksUpserted: S.Number,
+});
+export type IndexSummary = S.Schema.Type<typeof IndexSummary>;
+
+export const INDEX_SUMMARY: ContractDef<IndexSummary> = {
+  contractId: "index.summary",
+  version: 1,
+  schema: IndexSummary,
+};
+
+export const FILE_EVENT: ContractDef<FileEvent> = {
+  contractId: "fileevent",
+  version: 1,
+  schema: FileEvent,
+};
+
+export const CHUNK: ContractDef<Chunk> = {
+  contractId: "chunk",
+  version: 1,
+  schema: Chunk,
+};
+
+export const EMBEDDED_CHUNK: ContractDef<EmbeddedChunk> = {
+  contractId: "embedded.chunk",
+  version: 1,
+  schema: EmbeddedChunk,
+};
+
+export const CHUNK_BATCH: ContractDef<ChunkBatch> = {
+  contractId: "chunk.batch",
+  version: 1,
+  schema: ChunkBatch,
+};
+
+export const EMBEDDED_CHUNK_BATCH: ContractDef<EmbeddedChunkBatch> = {
+  contractId: "embedded.chunk.batch",
+  version: 1,
+  schema: EmbeddedChunkBatch,
+};
+
+/** 从元素契约构造流契约（Stream<T> 是独立契约种类，设计 §5.2 / D18） */
+export function streamOf<T>(inner: ContractDef<T>): ContractDef<StreamOf<T>> {
+  return {
+    contractId: `${inner.contractId}${STREAM_SUFFIX}`,
+    version: inner.version,
+    // 运行时不逐元素 decode（性能）；schema 仅为满足 ContractDef 形状，承载元素 schema 引用
+    schema: inner.schema as unknown as S.Schema<StreamOf<T>>,
+  };
+}
+
+export const FILE_EVENT_STREAM: ContractDef<StreamOf<FileEvent>> = streamOf(FILE_EVENT);
+export const CHUNK_STREAM: ContractDef<StreamOf<Chunk>> = streamOf(CHUNK);
+export const EMBEDDED_CHUNK_STREAM: ContractDef<StreamOf<EmbeddedChunk>> = streamOf(EMBEDDED_CHUNK);
+export const CHUNK_BATCH_STREAM: ContractDef<StreamOf<ChunkBatch>> = streamOf(CHUNK_BATCH);
+export const EMBEDDED_CHUNK_BATCH_STREAM: ContractDef<StreamOf<EmbeddedChunkBatch>> = streamOf(EMBEDDED_CHUNK_BATCH);
