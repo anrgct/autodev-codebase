@@ -1,5 +1,5 @@
 /**
- * Chunk 与 EmbeddedChunk 契约 —— 索引侧的核心数据单元（设计 §5.2）
+ * Chunk 契约 —— 索引侧的核心数据单元（设计 §5.2）
  *
  * Chunk = Span + 结构层级 + 语言 + 切分来源 + 文本。
  * 迁移源：旧 CodeBlock（parser.ts 产出），字段语义一一对应：
@@ -9,9 +9,6 @@
  *   chunkSource → 切分来源（tree-sitter / fallback / line-segment / markdown）
  *   segmentHash/fileHash → 稳定 ID 与文件指纹
  *   content → 文本
- *
- * EmbeddedChunk 是 embed pipe 的输出：Chunk + 向量。向量与 Chunk 分离，
- * 不污染 Chunk 契约（embedding 不是代码结构属性）。
  */
 import { Schema } from "effect";
 import { Span, SourceRef } from "./source";
@@ -44,12 +41,6 @@ export const Chunk = Schema.Struct({
   content: Schema.String,
 });
 export type Chunk = Schema.Schema.Type<typeof Chunk>;
-
-export const EmbeddedChunk = Schema.Struct({
-  chunk: Chunk,
-  embedding: Schema.Array(Schema.Number),
-});
-export type EmbeddedChunk = Schema.Schema.Type<typeof EmbeddedChunk>;
 
 /**
  * ChunkBatch —— 一个文件的全部 chunk（文件是索引的最小工作单元）。

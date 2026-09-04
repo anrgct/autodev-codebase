@@ -75,7 +75,7 @@ import { QuerySpec } from "./query";
 import { VectorBatch } from "./vector";
 import { HitSet } from "./hit";
 import { FileEvent } from "./fileevent";
-import { Chunk, EmbeddedChunk, ChunkBatch, EmbeddedChunkBatch } from "./chunk";
+import { ChunkBatch, EmbeddedChunkBatch } from "./chunk";
 import { STREAM_SUFFIX, type StreamOf } from "./stream";
 
 /** Surface 搜索输入（Plan 的 input 契约） */
@@ -114,11 +114,11 @@ export const HIT_SET: ContractDef<HitSet> = {
 // ─────────────────────────────────────────────────────────────────────────────
 // 阶段 2 契约实例（索引与监听领域，设计 §12.4 / D18）
 //
-// index.build / index.watch 的契约链（元素级）：
-//   index.input → fileevent.stream → fileevent.stream → chunk.stream
-//   (enumerate)     (prune)             (parse 1:N)       (embed)
-//     → embedded.chunk.stream → index.summary → index.summary
-//     (store 终结)               (markComplete)
+// index.build / index.watch 的契约链（P2-D3：文件批为流元素）：
+//   index.input → fileevent.stream → fileevent.stream → chunk.batch.stream
+//   (enumerate)     (prune)             (parse 每文件一批)   (embed)
+//     → embedded.chunk.batch.stream → index.summary → index.summary
+//     (store 终结)                       (markComplete)
 //
 // streamOf(inner) 生成流契约：contractId 加 `.stream` 后缀，与元素契约
 // 精确不相等（D12），单值与流之间必须经 collect / fromIterable 显式转换。
@@ -161,18 +161,6 @@ export const FILE_EVENT: ContractDef<FileEvent> = {
   schema: FileEvent,
 };
 
-export const CHUNK: ContractDef<Chunk> = {
-  contractId: "chunk",
-  version: 1,
-  schema: Chunk,
-};
-
-export const EMBEDDED_CHUNK: ContractDef<EmbeddedChunk> = {
-  contractId: "embedded.chunk",
-  version: 1,
-  schema: EmbeddedChunk,
-};
-
 export const CHUNK_BATCH: ContractDef<ChunkBatch> = {
   contractId: "chunk.batch",
   version: 1,
@@ -196,7 +184,5 @@ export function streamOf<T>(inner: ContractDef<T>): ContractDef<StreamOf<T>> {
 }
 
 export const FILE_EVENT_STREAM: ContractDef<StreamOf<FileEvent>> = streamOf(FILE_EVENT);
-export const CHUNK_STREAM: ContractDef<StreamOf<Chunk>> = streamOf(CHUNK);
-export const EMBEDDED_CHUNK_STREAM: ContractDef<StreamOf<EmbeddedChunk>> = streamOf(EMBEDDED_CHUNK);
 export const CHUNK_BATCH_STREAM: ContractDef<StreamOf<ChunkBatch>> = streamOf(CHUNK_BATCH);
 export const EMBEDDED_CHUNK_BATCH_STREAM: ContractDef<StreamOf<EmbeddedChunkBatch>> = streamOf(EMBEDDED_CHUNK_BATCH);

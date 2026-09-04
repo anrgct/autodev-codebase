@@ -71,10 +71,6 @@ export class SpanScoreService extends Context.Tag("SpanScoreService")<
 // ─────────────────────────────────────────────────────────────────────────────
 // EmbedIndex：索引侧嵌入（阶段 2；大 batch、文档输入模板、late chunking 分组）
 // ─────────────────────────────────────────────────────────────────────────────
-export interface EmbedIndexBatchResult {
-  /** 与输入文本一一对应的向量（顺序稳定，设计 §15.2 契约测试覆盖） */
-  readonly embeddings: ReadonlyArray<ReadonlyArray<number>>;
-}
 export class EmbedIndexService extends Context.Tag("EmbedIndexService")<
   EmbedIndexService,
   {

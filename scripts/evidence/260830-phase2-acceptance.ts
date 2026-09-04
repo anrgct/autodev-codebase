@@ -79,11 +79,7 @@ console.log("=== E-1 场景 E：search 路径零 scanner/watcher ===");
   ];
   assert(
     kinds.every((k) => !layer.registry.has(k)),
-    "search AppLayer 未注册任何 corpus/index 步骤（corpus.enumerate/watch 等）",
-  );
-  assert(
-    kinds.every((k) => !layer.registry.has(k)),
-    "search 路径零实例化扫描器与 watcher（模块未进入 search 注册表）",
+    "search AppLayer 未注册任何 corpus/index 步骤（scanner/watcher 零实例化）",
   );
 }
 

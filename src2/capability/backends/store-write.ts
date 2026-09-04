@@ -34,8 +34,6 @@ interface PreparedStatements {
   lookupRowid: Database.Statement;
   deleteVecByRowid: Database.Statement;
   insertVec: Database.Statement;
-  getAllFilePaths: Database.Statement;
-  countChunks: Database.Statement;
 }
 
 export interface LoadedStoreWrite {
@@ -291,8 +289,6 @@ export function makeStoreWriteFactory(args: {
             insertVec: db.prepare(
               `INSERT INTO vec_chunks (rowid, embedding) VALUES (CAST(? AS INTEGER), ?)`,
             ),
-            getAllFilePaths: db.prepare(`SELECT DISTINCT file_path FROM chunks`),
-            countChunks: db.prepare(`SELECT COUNT(*) AS c FROM chunks`),
           };
           schemaDim = dim;
         }

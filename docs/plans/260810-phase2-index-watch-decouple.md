@@ -2,7 +2,7 @@
 
 > 类型：Task Doc - 阶段 2  
 > 日期：2026-08-10  
-> 状态：实施完成（场景 E 验收 19/19 + demo2 端到端跑通）  
+> 状态：实施完成（场景 E 验收 18/18 + demo2 端到端跑通）  
 > 上游：[`260810-kernel-refactor-tasks.md`](./260810-kernel-refactor-tasks.md)  
 > 设计：[`260801-composable-effect-kernel-design.md`](./260801-composable-effect-kernel-design.md)
 
@@ -252,7 +252,7 @@ watch 源头用 `Stream.asyncPush`：register Effect（注册 fs.watch + finaliz
 
 **Wave 7 状态拆分**：Store 元数据（markComplete/markIncomplete + 维度 + embedder 身份）；RunReport 流式聚合计数 + 采样；进度事件 = streamElement 出口的日志级实现（每 20 元素一行）。
 
-**Wave 8 验收**：`scripts/evidence/260830-phase2-acceptance.ts` 19/19；demo2 端到端（全量/增量/force/删除/watch/交替写）见运行观测。
+**Wave 8 验收**：`scripts/evidence/260830-phase2-acceptance.ts` 18/18（初版 19 条中含 1 条重复断言，后续清理）；demo2 端到端（全量/增量/force/删除/watch/交替写）见运行观测。
 
 **实施中修的四个关键 bug**（均已沉淀为决策/注释）：
 1. embed 逐条分支漏 flatten → 流元素是数组而非对象（`.span` undefined）；
@@ -266,7 +266,7 @@ watch 源头用 `Stream.asyncPush`：register Effect（注册 fs.watch + finaliz
 npm run type-check                                      # src + src2 类型检查
 npx vitest run src2/                                     # 58 单测（48 旧 + 10 新）
 npx tsx scripts/evidence/260812-phase1-acceptance.ts    # 27/27（阶段 1 无回归）
-npx tsx scripts/evidence/260830-phase2-acceptance.ts    # 19/19
+npx tsx scripts/evidence/260830-phase2-acceptance.ts    # 18/18
 npx tsx src/cli.ts index2 -p demo2 --report             # 端到端（真实 llamacpp）
 npx tsx src/cli.ts search2 "query" -p demo2             # 新 writer 数据查询
 ```
@@ -277,7 +277,7 @@ npx tsx src/cli.ts search2 "query" -p demo2             # 新 writer 数据查�
 
 ### 2026-08-30（晚）：实施完成记录
 
-- 全部 8 个 Wave 交付，验收 19/19；
+- 全部 8 个 Wave 交付，验收 18/18；
 - 新增决策 P2-D3（ChunkBatch 文件批流形态——无限流分组尾组问题）、P2-D4（增量跳过归属源头）、P2-D5（modelId 派生逐字节一致）、P2-D6（asyncPush register 语义）；
 - 运行观测与归因分析补齐（demo2 实测数据）。
 

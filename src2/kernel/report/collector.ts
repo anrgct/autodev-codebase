@@ -179,15 +179,6 @@ function summarizeElement(elem: unknown): string {
   if (e["chunks"] !== undefined && e["source"]?.relPath !== undefined) {
     return `file-batch ${e["source"].relPath} chunks=${e["chunks"].length}`;
   }
-  // EmbeddedChunk：chunk 路径 + 行区间
-  if (e["chunk"]?.span?.source?.relPath !== undefined) {
-    const sp = e["chunk"].span;
-    return `chunk ${sp.source.relPath}:${sp.startLine}-${sp.endLine} dim=${e["embedding"]?.length ?? "?"}`;
-  }
-  // Chunk：路径 + 行区间
-  if (e["span"]?.source?.relPath !== undefined) {
-    return `chunk ${e["span"].source.relPath}:${e["span"].startLine}-${e["span"].endLine}`;
-  }
   try {
     return truncate(JSON.stringify(elem));
   } catch {
