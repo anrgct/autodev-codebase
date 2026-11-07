@@ -28,12 +28,6 @@ const REQUIRES_RESTART_KEYS: (keyof CodeIndexConfig)[] = [
   'embedderVercelAiGatewayApiKey',       // Vercel AI Gateway configuration
   'embedderOpenRouterApiKey',            // OpenRouter configuration
   'embedderGgufPath',           // LlamaCPP configuration
-  'embedderGgufLlmPath',                // LlamaCPP LLM configuration
-  'embedderPoolingMode',               // Pooling mode change requires model reload
-  'embedderPoolingLayer',              // Pooling layer change requires model reload
-  'embedderQueryPoolingLayer',         // Query pooling layer change requires model reload
-  'embedderUseChatTemplate',           // Chat template change requires model reload
-  'embedderLateChunkingContextSize',    // Late-chunking context window change requires model reload
   'qdrantUrl',                          // Vector store location
   'qdrantApiKey',                       // Vector store authentication
   'vectorStoreBackend',                 // Switching backends requires re-initialisation
@@ -57,15 +51,11 @@ const HOT_RELOADABLE_KEYS: (keyof CodeIndexConfig)[] = [
   'rerankerBatchSize',                  // Reranker batch size
   'highlighterEnabled',                 // Highlighter toggle
   'highlighterProvider',                // Highlighter provider change
-  'highlighterGgufPath',                // Highlighter model path
   'highlighterGgufLlmPath',             // Highlighter LLM model path
-  'highlighterGgufQrrankerPath',        // Highlighter QRRanker model path
   'highlighterTopK',                    // Highlighter top-K lines
   'highlighterMode',                    // Highlighter selection mode
   'highlighterThreshold',               // Highlighter threshold
   'highlighterConcurrency',             // Highlighter concurrency
-  'qrrankerDecodeSteps',                // QRRanker decode-stage attention steps (shared by highlighter & reranker)
-  'embedderConcurrency',                // Embedder concurrency
   'summarizerProvider',                 // Summarizer provider
   'summarizerOllamaBaseUrl',            // Summarizer Ollama URL
   'summarizerOllamaModelId',            // Summarizer Ollama model
@@ -203,12 +193,6 @@ export class CodeIndexConfigManager {
     } else if (embedderProvider === "llamacpp") {
       const modelPath = this.config.embedderGgufPath
       return !!(modelPath && vectorStoreOk)
-    } else if (embedderProvider === "llamacpp-llm") {
-      const modelPath = this.config.embedderGgufLlmPath
-      return !!(modelPath && vectorStoreOk)
-    } else if (embedderProvider === "llm2vec") {
-      const modelPath = this.config.embedderGgufLlm2vecPath
-      return !!(modelPath && vectorStoreOk)
     }
     return false
   }
@@ -265,13 +249,6 @@ export class CodeIndexConfigManager {
       rerankerMinScore: config.rerankerMinScore,
       rerankerBatchSize: config.rerankerBatchSize,
       rerankerConcurrency: config.rerankerConcurrency,
-      embedderConcurrency: config.embedderConcurrency,
-      embedderPoolingMode: config.embedderPoolingMode,
-      embedderPoolingLayer: config.embedderPoolingLayer,
-      embedderQueryPoolingLayer: config.embedderQueryPoolingLayer,
-      embedderLlmInstructionPrefix: config.embedderLlmInstructionPrefix,
-      embedderUseChatTemplate: config.embedderUseChatTemplate,
-      embedderLateChunkingContextSize: config.embedderLateChunkingContextSize,
       rerankerMaxRetries: config.rerankerMaxRetries,
       rerankerRetryDelayMs: config.rerankerRetryDelayMs,
       rerankerLlamaCppServer: config.rerankerLlamaCppServer,
@@ -292,14 +269,11 @@ export class CodeIndexConfigManager {
       // Highlighter
       highlighterEnabled: config.highlighterEnabled,
       highlighterProvider: config.highlighterProvider,
-      highlighterGgufPath: config.highlighterGgufPath,
       highlighterGgufLlmPath: config.highlighterGgufLlmPath,
-      highlighterGgufQrrankerPath: config.highlighterGgufQrrankerPath,
       highlighterTopK: config.highlighterTopK,
       highlighterMode: config.highlighterMode,
       highlighterThreshold: config.highlighterThreshold,
       highlighterConcurrency: config.highlighterConcurrency,
-      qrrankerDecodeSteps: config.qrrankerDecodeSteps,
     }
   }
 
@@ -353,8 +327,6 @@ export class CodeIndexConfigManager {
     const currentJinaApiKey = this.config.embedderJinaApiKey ?? ""
     const currentJinaBaseUrl = this.config.embedderJinaBaseUrl ?? ""
     const currentEmbedderGgufPath = this.config.embedderGgufPath ?? ""
-    const currentEmbedderGgufLlmPath = this.config.embedderGgufLlmPath ?? ""
-    const currentEmbedderConcurrency = this.config.embedderConcurrency
     const currentQdrantUrl = this.config.qdrantUrl ?? ""
     const currentQdrantApiKey = this.config.qdrantApiKey ?? ""
 
@@ -394,30 +366,6 @@ export class CodeIndexConfigManager {
     }
 
     if ((prev?.embedderGgufPath ?? "") !== currentEmbedderGgufPath) {
-      return true
-    }
-
-    if ((prev?.embedderGgufLlmPath ?? "") !== currentEmbedderGgufLlmPath) {
-      return true
-    }
-
-    if ((prev?.embedderPoolingMode ?? "mean") !== (this.config.embedderPoolingMode ?? "mean")) {
-      return true
-    }
-
-    if ((prev?.embedderPoolingLayer ?? "last") !== (this.config.embedderPoolingLayer ?? "last")) {
-      return true
-    }
-
-    if ((prev?.embedderQueryPoolingLayer ?? "last") !== (this.config.embedderQueryPoolingLayer ?? "last")) {
-      return true
-    }
-
-    if ((prev?.embedderUseChatTemplate ?? false) !== (this.config.embedderUseChatTemplate ?? false)) {
-      return true
-    }
-
-    if ((prev?.embedderLateChunkingContextSize ?? 0) !== (this.config.embedderLateChunkingContextSize ?? 0)) {
       return true
     }
 
@@ -533,12 +481,6 @@ export class CodeIndexConfigManager {
     if (this.config?.embedderProvider === "llamacpp") {
       return this.config?.embedderGgufPath ?? this.config?.embedderModelId
     }
-    if (this.config?.embedderProvider === "llamacpp-llm") {
-      return this.config?.embedderGgufLlmPath ?? this.config?.embedderModelId
-    }
-    if (this.config?.embedderProvider === "llm2vec") {
-      return this.config?.embedderGgufLlm2vecPath ?? this.config?.embedderModelId
-    }
     return this.config?.embedderModelId
   }
 
@@ -641,8 +583,6 @@ export class CodeIndexConfigManager {
         openAiCompatibleModelId: this.config.rerankerOpenAiCompatibleModelId,
         openAiCompatibleApiKey: this.config.rerankerOpenAiCompatibleApiKey,
         ggufPath: this.config.rerankerGgufPath,
-        ggufQrrankerPath: this.config.rerankerGgufQrrankerPath,
-        ggufLlmPath: this.config.rerankerGgufLlmPath,
         llamaCppServer: this.config.rerankerLlamaCppServer === true,
         llamaCppServerBinPath: this.config.rerankerLlamaCppServerBinPath,
         minScore: this.config.rerankerMinScore,
@@ -684,10 +624,8 @@ export class CodeIndexConfigManager {
   public get highlighterConfig(): HighlighterConfig {
     return {
       enabled: this.config?.highlighterEnabled === true,
-      provider: this.config?.highlighterProvider ?? "semantic-highlight",
-      ggufPath: this.config?.highlighterGgufPath,
+      provider: this.config?.highlighterProvider ?? "llamacpp-llm",
       ggufLlmPath: this.config?.highlighterGgufLlmPath,
-      ggufQrrankerPath: this.config?.highlighterGgufQrrankerPath,
       topK: this.config?.highlighterTopK ?? 20,
       mode: this.config?.highlighterMode ?? "topk",
       threshold: this.config?.highlighterThreshold ?? 0.5,

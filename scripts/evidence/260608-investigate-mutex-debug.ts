@@ -4,7 +4,7 @@
  * 调试: 为什么 sequences=1 + mutex + setImmediate 仍然失败
  */
 
-import { getLlama, QwenChatWrapper, LlamaChatSession, LlamaLogLevel } from "@realtimex/node-llama-cpp"
+import { getLlama, QwenChatWrapper, LlamaChatSession, LlamaLogLevel } from "node-llama-cpp"
 import * as jsoncParser from "jsonc-parser"
 import * as fs from "fs"
 import * as path from "path"

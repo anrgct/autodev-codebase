@@ -6,7 +6,7 @@
  * 找到在 dispose 后到 push 之间, 谁占着 context 锁
  */
 
-import { getLlama, QwenChatWrapper, LlamaChatSession, LlamaLogLevel } from "@realtimex/node-llama-cpp"
+import { getLlama, QwenChatWrapper, LlamaChatSession, LlamaLogLevel } from "node-llama-cpp"
 import * as jsoncParser from "jsonc-parser"
 import * as fs from "fs"
 import * as path from "path"

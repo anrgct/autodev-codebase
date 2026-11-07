@@ -534,23 +534,14 @@ async function main() {
 
   // 输出结果
   const rawConfig = await deps.configProvider.getConfig()
-  // llamacpp / llamacpp-llm provider 实际使用的模型来自 GGUF 路径，不是 embedderModelId
+  // llamacpp provider 实际使用的模型来自 GGUF 路径，不是 embedderModelId
   let actualModel = rawConfig?.embedderModelId ?? "unknown"
   if (rawConfig?.embedderProvider === "llamacpp" && rawConfig?.embedderGgufPath) {
     const ggufFile = rawConfig.embedderGgufPath.split("/").pop() || ""
     actualModel = ggufFile.replace(/\.gguf$/, "")
-  } else if (rawConfig?.embedderProvider === "llamacpp-llm" && rawConfig?.embedderGgufLlmPath) {
-    const ggufFile = rawConfig.embedderGgufLlmPath.split("/").pop() || ""
-    actualModel = ggufFile.replace(/\.gguf$/, "")
-  } else if (rawConfig?.embedderProvider === "llm2vec" && rawConfig?.embedderGgufLlm2vecPath) {
-    const ggufFile = rawConfig.embedderGgufLlm2vecPath.split("/").pop() || ""
-    actualModel = ggufFile.replace(/\.gguf$/, "")
   }
-  // poolingMode 仅对 llamacpp-llm 生效，llamacpp 使用内置 embedding 模型（GGUF 自带 pool）
-  let effectivePooling = rawConfig?.embedderPoolingMode ?? "n/a"
-  if (rawConfig?.embedderProvider !== "llamacpp-llm") {
-    effectivePooling = "model-builtin"
-  }
+  // llamacpp 使用内置 embedding 模型（GGUF 自带 pool）
+  const effectivePooling = "model-builtin"
   const finalResults: EvalResults = {
     config: {
       embedder: rawConfig?.embedderProvider ?? "unknown",

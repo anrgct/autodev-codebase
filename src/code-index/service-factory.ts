@@ -7,23 +7,16 @@ import { VercelAiGatewayEmbedder } from "./embedders/vercel-ai-gateway"
 import { OpenRouterEmbedder } from "./embedders/openrouter"
 import { JinaEmbedder } from "./embedders/jina-embedder"
 import { LlamaCppEmbedder } from "./embedders/llamacpp"
-import { LlamaCppLlmEmbedder } from "./embedders/llamacpp-llm"
-import { LlamaCppLlm2VecEmbedder } from "./embedders/llamacpp-llm2vec"
 import { OllamaLLMReranker } from "./rerankers/ollama"
 import { OpenAICompatibleReranker } from "./rerankers/openai-compatible"
 import { LlamaCppReranker } from "./rerankers/llamacpp-rerank"
-import { LlamaCppLLMReranker } from "./rerankers/llamacpp-llm-rerank"
-import { QRRankerReranker } from "./rerankers/qrranker"
-import { SemanticHighlightReranker } from "./rerankers/semantic-highlight"
 import { OllamaSummarizer } from "./summarizers/ollama"
 import { OpenAICompatibleSummarizer } from "./summarizers/openai-compatible"
 import { LlamaCppSummarizer } from "./summarizers/llamacpp"
-import { SemanticHighlightHighlighter } from "./highlighters/semantic-highlight"
 import { LlamaCppLLMHighlighter } from "./highlighters/llamacpp-llm"
-import { QRRankerHighlighter } from "./highlighters/qrranker"
 import { createHash } from "crypto"
 import { QdrantClient } from "@qdrant/js-client-rest"
-import { getLlama, LlamaModel, LlamaLogLevel } from "@realtimex/node-llama-cpp"
+import { getLlama, LlamaModel, LlamaLogLevel } from "node-llama-cpp"
 import { EmbedderProvider, getDefaultModelId, getModelDimension } from "../shared/embeddingModels"
 import { QdrantVectorStore } from "./vector-store/qdrant-client"
 import { codeParser, DirectoryScanner, FileWatcher } from "./processors"
@@ -157,94 +150,10 @@ export class CodeIndexServiceFactory {
         config.embedderLlamaCppGpuLayers,
         this.logger,
       )
-    } else if (provider === "llamacpp-llm") {
-      if (!config.embedderGgufLlmPath) {
-        throw new Error("LLM GGUF model path missing for llamacpp-llm embedder creation")
-      }
-      return new LlamaCppLlmEmbedder(
-        config.embedderGgufLlmPath,
-        config.embedderLlamaCppGpuLayers,
-        config.embedderConcurrency ?? 1,
-        this.logger,
-        config.embedderPoolingMode,
-        config.embedderLlmInstructionPrefix,
-        this._resolveIndexLayer(config),
-        config.embedderUseChatTemplate,
-        config.embedderLateChunkingContextSize ?? 0,
-      )
-    } else if (provider === "llm2vec") {
-      if (!config.embedderGgufLlm2vecPath) {
-        throw new Error("LLM2Vec GGUF model path missing for llm2vec embedder creation")
-      }
-      return new LlamaCppLlm2VecEmbedder(
-        config.embedderGgufLlm2vecPath,
-        config.embedderLlamaCppGpuLayers,
-        this.logger,
-        config.embedderLlmInstructionPrefix,
-      )
     }
 
     throw new Error(
       t("embeddings:serviceFactory.invalidEmbedderType", { embedderProvider: config.embedderProvider }),
-    )
-  }
-
-  /**
-   * Resolve index pooling layer: POOLING_LAYER env var > config.embedderPoolingLayer > "last"
-   */
-  private _resolveIndexLayer(config: Record<string, any>): "last" | number | string {
-    return this._resolveLayerFromEnv("POOLING_LAYER") ?? config["embedderPoolingLayer"] ?? "last"
-  }
-
-  /**
-   * Resolve query pooling layer: QUERY_POOLING_LAYER env var > config.embedderQueryPoolingLayer > config.embedderPoolingLayer > "last"
-   */
-  private _resolveQueryLayer(config: Record<string, any>): "last" | number | string {
-    return this._resolveLayerFromEnv("QUERY_POOLING_LAYER") ?? config["embedderQueryPoolingLayer"] ?? config["embedderPoolingLayer"] ?? "last"
-  }
-
-  /**
-   * Parse layer value from environment variable.
-   * Supports: "last", "15", "-1", "2/3"
-   */
-  private _resolveLayerFromEnv(envName: string): "last" | number | string | null {
-    if (typeof process === "undefined") return null
-    const v = process.env[envName]
-    if (!v) return null
-    if (v === "last") return "last"
-    const n = parseInt(v, 10)
-    if (!isNaN(n)) return n
-    if (/^\d+\/\d+$/.test(v)) return v
-    return null
-  }
-
-  /**
-   * Creates a query embedder instance with potentially different pooling layer.
-   * For llamacpp-llm, uses _resolveQueryLayer() (QUERY_POOLING_LAYER env > config).
-   * For all other providers, returns the same as createEmbedder().
-   */
-  public createQueryEmbedder(): IEmbedder {
-    const config = this.configManager.getConfig()
-    const provider = config.embedderProvider
-
-    if (provider !== "llamacpp-llm") {
-      return this.createEmbedder()
-    }
-
-    if (!config.embedderGgufLlmPath) {
-      throw new Error("LLM GGUF model path missing for llamacpp-llm query embedder creation")
-    }
-
-    return new LlamaCppLlmEmbedder(
-      config.embedderGgufLlmPath,
-      config.embedderLlamaCppGpuLayers,
-      config.embedderConcurrency ?? 1,
-      this.logger,
-      config.embedderPoolingMode,
-      config.embedderLlmInstructionPrefix,
-      this._resolveQueryLayer(config),
-      config.embedderUseChatTemplate,
-      config.embedderLateChunkingContextSize ?? 0,
     )
   }
 
@@ -289,15 +198,11 @@ export class CodeIndexServiceFactory {
 
     const provider = config.embedderProvider as EmbedderProvider
 
-    // For llamacpp/llamacpp-llm/llm2vec, derive modelId from GGUF path (it's the source of truth)
-    // This avoids global config leaking embedderModelId from a different provider
+    // For llamacpp, derive modelId from the GGUF path (it's the source of truth).
+    // This avoids global config leaking embedderModelId from a different provider.
     const modelId = provider === "llamacpp" && config.embedderGgufPath
       ? (this._deriveModelIdFromGgufPath(config.embedderGgufPath) ?? getDefaultModelId(provider))
-      : provider === "llamacpp-llm" && config.embedderGgufLlmPath
-        ? (this._deriveModelIdFromGgufPath(config.embedderGgufLlmPath) ?? getDefaultModelId(provider))
-        : provider === "llm2vec" && config.embedderGgufLlm2vecPath
-          ? (this._deriveModelIdFromGgufPath(config.embedderGgufLlm2vecPath) ?? getDefaultModelId(provider))
-          : (config.embedderModelId ?? getDefaultModelId(provider))
+      : (config.embedderModelId ?? getDefaultModelId(provider))
 
     // Layer 1: Profile (zero overhead, from EMBEDDING_MODEL_PROFILES)
     let vectorSize = getModelDimension(provider, modelId)
@@ -486,19 +391,14 @@ export class CodeIndexServiceFactory {
       throw new Error(t("embeddings:serviceFactory.codeIndexingNotConfigured"))
     }
 
-    const provider = this.configManager.getConfig().embedderProvider
-
     // 先创建 embedder，这样 createVectorStore() 做维度检测时可以直接复用，
-    // 避免本地模型（llamacpp/llamacpp-llm）重复加载多份实例。
+    // 避免本地模型（llamacpp）重复加载多份实例。
     const embedder = this.createEmbedder()
     const vectorStore = await this.createVectorStore(embedder)
 
-    // 所有使用本地 GGUF 模型的 provider，query embedder 直接复用文档 embedder。
-    // createQueryEmbedder() 对非 llamacpp-llm 会再调一次 createEmbedder() 新建实例，
-    // 对于本地模型是纯浪费（即使模型很小）。API 类 provider（ollama/openai 等）没有
-    // 本地资源消耗，想一视同仁复用也行，语义上它们本就是同一个接口。
-    const localProviders = ["llamacpp", "llamacpp-llm", "llm2vec"]
-    const queryEmbedder = localProviders.includes(provider) ? embedder : this.createQueryEmbedder()
+    // query 与 document 复用同一个 embedder 实例：两者语义上本就是同一个接口，
+    // 复用可以避免本地 GGUF 模型重复加载。
+    const queryEmbedder = embedder
     const parser = codeParser
     const scanner = this.createDirectoryScanner(embedder, vectorStore, parser, fileSystem, workspace, pathUtils)
     const fileWatcher = this.createFileWatcher(fileSystem, eventBus, workspace, pathUtils, embedder, vectorStore, cacheManager)
@@ -546,32 +446,6 @@ export class CodeIndexServiceFactory {
       )
     }
 
-    if (config.provider === 'qrranker') {
-      const qrrankerPath = config.ggufQrrankerPath || config.ggufPath
-      if (!qrrankerPath) {
-        this.warn("Reranker is enabled with qrranker provider but rerankerGgufQrrankerPath is not configured")
-        return undefined
-      }
-      // Resolve shared qrrankerDecodeSteps from the root CodeIndexConfig.
-      const decodeSteps = this.configManager.getConfig()?.qrrankerDecodeSteps ?? 0
-      return new QRRankerReranker(
-        qrrankerPath,
-        this.logger,
-        config.batchSize || 10,
-        config.concurrency || 2,
-        config.maxRetries || 2,
-        config.retryDelayMs || 1000,
-        decodeSteps,
-      )
-    }
-
-    if (config.provider === 'semantic-highlight' && config.ggufPath) {
-      return new SemanticHighlightReranker(
-        config.ggufPath,
-        this.logger,
-      )
-    }
-
     if (config.provider === 'llamacpp') {
       // Dedicated reranker model path → cross-encoder rerank mode (or server mode)
       if (config.ggufPath) {
@@ -585,23 +459,6 @@ export class CodeIndexServiceFactory {
 
       this.warn("Reranker is enabled with llamacpp provider but rerankerGgufPath is not configured")
       return undefined
-    }
-
-    if (config.provider === 'llamacpp-llm') {
-      // LLM model path → chat-based rerank mode
-      if (!config.ggufLlmPath) {
-        this.warn("Reranker is enabled with llamacpp-llm provider but rerankerGgufLlmPath is not configured")
-        return undefined
-      }
-      const model = await this._getOrCreateLlamaCppLlmModel(config.ggufLlmPath)
-      return new LlamaCppLLMReranker(
-        model,
-        this.logger,
-        config.batchSize || 10,
-        config.concurrency || 3,
-        config.maxRetries || 3,
-        config.retryDelayMs || 1000
-      )
     }
 
     // If provider is undefined or unknown, return undefined
@@ -702,49 +559,13 @@ export class CodeIndexServiceFactory {
       return undefined
     }
 
-    const provider = config.provider ?? "semantic-highlight"
-
-    if (provider === "llamacpp-llm") {
-      if (!config.ggufLlmPath) {
-        this.warn("Highlighter is enabled with llamacpp-llm provider but highlighterGgufLlmPath is not configured")
-        return undefined
-      }
-      // Model is loaded lazily on first highlight() call
-      return new LlamaCppLLMHighlighter(
-        config.ggufLlmPath,
-        config.topK ?? 20,
-        this.logger,
-        config.mode ?? "topk",
-        config.threshold ?? 0.5,
-      )
-    }
-
-    if (provider === "qrranker") {
-      if (!config.ggufQrrankerPath) {
-        this.warn("Highlighter is enabled with qrranker provider but highlighterGgufQrrankerPath is not configured")
-        return undefined
-      }
-      // Resolve shared qrrankerDecodeSteps from the root CodeIndexConfig.
-      const decodeSteps = this.configManager.getConfig()?.qrrankerDecodeSteps ?? 0
-      // Model is loaded lazily on first highlight() call (independent of reranker)
-      return new QRRankerHighlighter(
-        config.ggufQrrankerPath,
-        config.topK ?? 20,
-        this.logger,
-        config.mode ?? "topk",
-        config.threshold ?? 0.5,
-        decodeSteps,
-      )
-    }
-
-    // Default: semantic-highlight (dedicated model)
-    if (!config.ggufPath) {
-      this.warn("Highlighter is enabled but highlighterGgufPath is not configured")
+    if (!config.ggufLlmPath) {
+      this.warn("Highlighter is enabled with llamacpp-llm provider but highlighterGgufLlmPath is not configured")
       return undefined
     }
-
-    return new SemanticHighlightHighlighter(
-      config.ggufPath,
+    // Model is loaded lazily on first highlight() call
+    return new LlamaCppLLMHighlighter(
+      config.ggufLlmPath,
       config.topK ?? 20,
       this.logger,
       config.mode ?? "topk",

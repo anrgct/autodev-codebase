@@ -43,7 +43,7 @@ export const CONFIG_KEY_METADATA: Record<ConfigKey, ConfigKeyMetadata> = {
   // Embedder - General
   embedderProvider: {
     type: 'enum',
-    enumValues: ['openai', 'ollama', 'openai-compatible', 'jina', 'gemini', 'mistral', 'vercel-ai-gateway', 'openrouter', 'llamacpp', 'llamacpp-llm', 'llm2vec'] as const,
+    enumValues: ['openai', 'ollama', 'openai-compatible', 'jina', 'gemini', 'mistral', 'vercel-ai-gateway', 'openrouter', 'llamacpp'] as const,
     description: 'Embedding provider to use'
   },
   embedderModelId: { type: 'string', description: 'Model identifier for embeddings' },
@@ -86,32 +86,6 @@ export const CONFIG_KEY_METADATA: Record<ConfigKey, ConfigKeyMetadata> = {
   embedderGgufPath: { type: 'string', description: 'Path to LlamaCPP GGUF model file for embeddings' },
   embedderLlamaCppGpuLayers: { type: 'integer', minValue: 0, description: 'Number of GPU layers for LlamaCPP (0 for CPU only)' },
 
-  // Embedder - LlamaCPP LLM
-  embedderGgufLlmPath: { type: 'string', description: 'Path to LLM GGUF model file for LLM-based embeddings (llamacpp-llm provider)' },
-
-  // Embedder - LLM2Vec
-  embedderGgufLlm2vecPath: { type: 'string', description: 'Path to LLM2Vec GGUF model file (llm2vec provider, e.g. qwen3-06b-llm2vec-unified-q8_0-mlp.gguf)' },
-
-  embedderConcurrency: { type: 'integer', minValue: 1, description: 'Maximum concurrent embedding requests for llamacpp-llm embedder' },
-  embedderPoolingMode: {
-    type: 'enum',
-    enumValues: ['late-chunking', 'last-token', 'mean', 'qr-weighted'] as const,
-    description: 'Pooling mode for LLM embedder: late-chunking (file-level), last-token, mean, or qr-weighted (attention-weighted)'
-  },
-  embedderPoolingLayer: {
-    type: 'union',
-    unionTypes: ['string', 'integer'] as const,
-    description: 'Target transformer layer for embedding extraction: "last" (default) or 0-based layer index (e.g., 15 for mid-layer)'
-  },
-  embedderQueryPoolingLayer: {
-    type: 'union',
-    unionTypes: ['string', 'integer'] as const,
-    description: 'Target transformer layer for QUERY embedding (falls back to embedderPoolingLayer if not set). Asymmetric layers (e.g., index=22, query=23) can improve MRR by 48%'
-  },
-  embedderLlmInstructionPrefix: { type: 'boolean', description: 'Enable instruction prefix for llamacpp-llm queries (may not help all models)' },
-  embedderUseChatTemplate: { type: 'boolean', description: 'Wrap text in MiniCPM ChatML format (<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n) before embedding extraction. Uses the model with its instruct-tuned distribution.' },
-  embedderLateChunkingContextSize: { type: 'integer', minValue: 0, description: 'Late-chunking context window upper limit (tokens). 0 = auto (use model\'s actual context size). Smaller values speed up indexing at the cost of cross-chunk context.' },
-
   // Vector Store
   qdrantUrl: { type: 'string', description: 'Qdrant server URL' },
   qdrantApiKey: { type: 'string', description: 'Qdrant API key' },
@@ -134,7 +108,7 @@ export const CONFIG_KEY_METADATA: Record<ConfigKey, ConfigKeyMetadata> = {
   rerankerEnabled: { type: 'boolean', description: 'Enable LLM reranking for search results' },
   rerankerProvider: {
     type: 'enum',
-    enumValues: ['ollama', 'openai-compatible', 'llamacpp', 'llamacpp-llm'] as const,
+    enumValues: ['ollama', 'openai-compatible', 'llamacpp'] as const,
     description: 'Reranker provider to use'
   },
   rerankerOllamaBaseUrl: { type: 'string', description: 'Ollama server base URL for reranking' },
@@ -142,12 +116,10 @@ export const CONFIG_KEY_METADATA: Record<ConfigKey, ConfigKeyMetadata> = {
   rerankerOpenAiCompatibleBaseUrl: { type: 'string', description: 'OpenAI-compatible server base URL for reranking' },
   rerankerOpenAiCompatibleModelId: { type: 'string', description: 'OpenAI-compatible model ID for reranking' },
   rerankerOpenAiCompatibleApiKey: { type: 'string', description: 'OpenAI-compatible API key for reranking' },
-  rerankerGgufPath: { type: 'string', description: 'Path to dedicated reranker GGUF model (provider=llamacpp/llamacpp-llm)' },
-  rerankerGgufQrrankerPath: { type: 'string', description: 'Path to QRRanker GGUF model for QR attention-based reranking (provider=qrranker)' },
-  rerankerGgufLlmPath: { type: 'string', description: 'Path to LLM GGUF model for chat-based reranking (provider=llamacpp-llm)' },
+  rerankerGgufPath: { type: 'string', description: 'Path to dedicated reranker GGUF model (provider=llamacpp)' },
   rerankerLlamaCppServer: { type: 'boolean', description: 'Use llama.cpp server for reranking (auto-starts/stop server)' },
   rerankerLlamaCppServerBinPath: { type: 'string', description: 'Path to llama-server binary (used when rerankerLlamaCppServer is true)' },
-  rerankerMinScore: { type: 'number', minValue: 0, maxValue: 1, description: 'Minimum score for reranked results' },
+  rerankerMinScore: { type: 'number', minValue: 0, maxValue: 10, description: 'Minimum score for reranked results (reranker scores are sigmoid(rawLogit) * 10, i.e. 0-10)' },
   rerankerBatchSize: { type: 'integer', minValue: 1, description: 'Batch size for reranking' },
   rerankerConcurrency: { type: 'integer', minValue: 1, description: 'Maximum concurrent reranking requests' },
   rerankerMaxRetries: { type: 'integer', minValue: 0, description: 'Maximum number of retries for reranking' },
@@ -180,12 +152,10 @@ export const CONFIG_KEY_METADATA: Record<ConfigKey, ConfigKeyMetadata> = {
   highlighterEnabled: { type: 'boolean', description: 'Enable semantic line-level highlighting for search results' },
   highlighterProvider: {
     type: 'enum',
-    enumValues: ['semantic-highlight', 'llamacpp-llm', 'qrranker'] as const,
-    description: 'Highlight provider: semantic-highlight (dedicated model), llamacpp-llm (LLM prompt-based), or qrranker (QRRanker attention-based)'
+    enumValues: ['llamacpp-llm'] as const,
+    description: 'Highlight provider: llamacpp-llm (LLM prompt-based)'
   },
-  highlighterGgufPath: { type: 'string', description: 'Path to dedicated semantic-highlight GGUF model (provider=semantic-highlight)' },
   highlighterGgufLlmPath: { type: 'string', description: 'Path to LLM GGUF model for prompt-based highlighting (provider=llamacpp-llm, e.g. 0.6B model)' },
-  highlighterGgufQrrankerPath: { type: 'string', description: 'Path to QRRanker GGUF model for attention-based highlighting (provider=qrranker, Qwen3-4B)' },
   highlighterTopK: { type: 'integer', minValue: 1, description: 'Number of top-K lines to keep (topk mode)' },
   highlighterMode: {
     type: 'enum',
@@ -208,11 +178,6 @@ export const CONFIG_KEY_METADATA: Record<ConfigKey, ConfigKeyMetadata> = {
   escalateThinkingBudget: { type: 'integer', minValue: 0, description: 'Anthropic thinking budget tokens (default: 8000). Used when client does not provide thinking.' },
   escalateMaxTokens: { type: 'integer', minValue: 1, description: 'Default max_tokens for Anthropic Messages API (default: 4096). Used when client does not provide max_tokens.' },
   escalateForceAdvisor: { type: 'boolean', description: 'Forced-escalation switch, works in BOTH self-report and advisor modes. When true (or "true"), deterministically escalates at fixed moments based on message shape (user turn / tool error / every 5 tools / task done). In advisor mode: fakes an advisor tool_call to consult pro. In self-report mode: skips flash and dispatches directly to pro (pre-request rules) or re-answers on pro after flash (task-done). Sticky pro is auto-disabled in self-report mode. Can also be a comma-separated list of rule names to enable only specific rules, e.g. "user-turn,task-done". Default: false.' },
-
-  // QRRanker shared tuning: average attention over N decode steps.
-  // 0 = default (prefill-only, no decode cost). 20+ = prefill + N decode.
-  // See docs/plans/260604-qrranker-highlight-penalty.md.
-  qrrankerDecodeSteps: { type: 'integer', minValue: 0, description: 'QRRanker decode steps for attention averaging (0=prefill-only default, 20+=decode-stage, ~2.2x cost at N=20). Shared by highlighter & reranker.' }
 }
 
 /**

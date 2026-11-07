@@ -75,7 +75,7 @@ export async function measureCancelLatency<A, E>(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 真实 llama.cpp native adapter（@realtimex/node-llama-cpp）
+// 真实 llama.cpp native adapter（node-llama-cpp）
 // 每个粗粒度出口（embed）逐个包 uninterruptible。
 // ─────────────────────────────────────────────────────────────────────────────
 export interface NativeEmbedder {
@@ -84,7 +84,7 @@ export interface NativeEmbedder {
 }
 
 export async function loadNativeEmbedder(modelPath: string, gpuLayers?: number): Promise<NativeEmbedder> {
-  const { getLlama, LlamaLogLevel } = await import("@realtimex/node-llama-cpp");
+  const { getLlama, LlamaLogLevel } = await import("node-llama-cpp");
   // 用结构化类型装载 ctx/model，避免复杂泛型；as any 仅用于跨包加载边界
   interface NativeCtx {
     getEmbeddingFor(t: string): Promise<{ vector: Iterable<number> }>;

@@ -74,7 +74,7 @@ export class NodeConfigProvider implements IConfigProvider {
         apiKey: config.embedderJinaApiKey || "",
         baseUrl: config.embedderJinaBaseUrl || "https://api.jina.ai/v1"
       }
-    } else if (config.embedderProvider === "llamacpp" || config.embedderProvider === "llamacpp-llm") {
+    } else if (config.embedderProvider === "llamacpp") {
       return {
         provider: "ollama",
         model: "llamacpp",
@@ -301,10 +301,6 @@ export class NodeConfigProvider implements IConfigProvider {
       if (!this.config.embedderGgufPath) {
         return false
       }
-    } else if (embedderProvider === "llamacpp-llm") {
-      if (!this.config.embedderGgufLlmPath) {
-        return false
-      }
     }
 
     // Check Qdrant configuration
@@ -379,11 +375,6 @@ export class NodeConfigProvider implements IConfigProvider {
       case "llamacpp":
         if (!config.embedderGgufPath) {
           errors.push('LlamaCPP model path is required')
-        }
-        break
-      case "llamacpp-llm":
-        if (!config.embedderGgufLlmPath) {
-          errors.push('LLM GGUF model path is required for llamacpp-llm embedder')
         }
         break
     }

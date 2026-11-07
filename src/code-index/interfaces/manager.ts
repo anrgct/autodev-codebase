@@ -96,8 +96,6 @@ export type EmbedderProvider =
   | "vercel-ai-gateway"
   | "openrouter"
   | "llamacpp"
-  | "llamacpp-llm"
-  | "llm2vec"
 
 export interface IndexProgressUpdate {
   systemStatus: IndexingState

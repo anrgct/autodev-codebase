@@ -23,15 +23,13 @@ export interface RerankerInfo {
 
 export interface RerankerConfig {
   enabled: boolean
-  provider: 'ollama' | 'openai-compatible' | 'llamacpp' | 'llamacpp-llm' | 'qrranker' | 'semantic-highlight'
+  provider: 'ollama' | 'openai-compatible' | 'llamacpp'
   ollamaBaseUrl?: string
   ollamaModelId?: string
   openAiCompatibleBaseUrl?: string
   openAiCompatibleModelId?: string
   openAiCompatibleApiKey?: string
   ggufPath?: string
-  ggufQrrankerPath?: string
-  ggufLlmPath?: string
   llamaCppServer?: boolean
   llamaCppServerBinPath?: string
   minScore?: number

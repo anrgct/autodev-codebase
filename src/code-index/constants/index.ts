@@ -25,12 +25,6 @@ export const DEFAULT_CONFIG: CodeIndexConfig = {
   hybridSearchDenseWeight: 1.0,
   hybridSearchSparseWeight: 0.3,
   rerankerEnabled: false,
-  embedderConcurrency: 1,
-  embedderPoolingMode: "mean",
-  embedderPoolingLayer: "last",
-  embedderQueryPoolingLayer: "last",
-  embedderLlmInstructionPrefix: false,
-  embedderUseChatTemplate: false,
   rerankerConcurrency: 3,
   rerankerMaxRetries: 3,
   rerankerRetryDelayMs: 1000,
@@ -93,7 +87,6 @@ export const EMBEDDER_BATCH_SIZES: { [key: string]: number } = {
     "vercel-ai-gateway": 60,
     "openrouter": 60,
     "ollama": 20, // Smaller batch size for Ollama to prevent timeouts with large local models
-    "llm2vec": 1, // LLM2Vec: per-sample processing (tokenize+MLP), batch=1
 }
 
 /**

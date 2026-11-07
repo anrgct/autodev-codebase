@@ -1,4 +1,4 @@
-import { getLlama, LlamaLogLevel } from "@realtimex/node-llama-cpp";
+import { getLlama, LlamaLogLevel } from "node-llama-cpp";
 async function main() {
   const llama = await getLlama({ logLevel: LlamaLogLevel.disabled });
   const model = await llama.loadModel({ modelPath: "/Users/anrgct/llm_models/unsloth/gemma-3-270m-it-GGUF/gemma-3-270m-it-F16.gguf" });

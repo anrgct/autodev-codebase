@@ -10,8 +10,6 @@ export type EmbedderProvider =
   | "vercel-ai-gateway"
   | "openrouter"
   | "llamacpp"
-  | "llamacpp-llm"
-  | "llm2vec"
 
 /**
  * Ollama embedder configuration
@@ -96,15 +94,6 @@ export interface OpenRouterEmbedderConfig {
 }
 
 /**
- * LLM2Vec embedder configuration
- */
-export interface Llm2VecEmbedderConfig {
-  provider: "llm2vec"
-  modelPath: string
-  dimension: number
-}
-
-/**
  * Union type for all embedder configurations
  */
 export type EmbedderConfig =
@@ -116,7 +105,6 @@ export type EmbedderConfig =
   | MistralEmbedderConfig
   | VercelAiGatewayEmbedderConfig
   | OpenRouterEmbedderConfig
-  | Llm2VecEmbedderConfig
 
 /**
  * Configuration state for the code indexing feature
@@ -166,29 +154,6 @@ export interface CodeIndexConfig {
   embedderGgufPath?: string
   embedderLlamaCppGpuLayers?: number
 
-  // Embedder - LlamaCPP LLM（通用 LLM 作为 embedder）
-  embedderGgufLlmPath?: string
-
-  // Embedder - LLM2Vec 特定参数
-  embedderGgufLlm2vecPath?: string
-  embedderConcurrency?: number
-  embedderPoolingMode?: "late-chunking" | "last-token" | "mean" | "qr-weighted"
-  embedderPoolingLayer?: "last" | number | string
-  // 查询端独立层配置（不设时回退到 embedderPoolingLayer）。
-  // 实验发现非对称层（index L22 + query L23）MRR 比对称层高 48%（0.55 vs 0.37）
-  embedderQueryPoolingLayer?: "last" | number | string
-  embedderLlmInstructionPrefix?: boolean
-  // llamacpp-llm 指令前缀开关：为 query 添加 "Instruct: ..." 前缀以引导 LLM hidden states
-  embedderUseChatTemplate?: boolean
-  // llamacpp-llm 聊天模板开关：将文本包装为完整 MiniCPM ChatML 格式
-  // (<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n) 再送入 getEmbeddingsForTokens，
-  // 让模型在 instruct-tuned 的语义空间下提取 hidden states
-
-  // late-chunking 子批次切分的上下文窗口上限（token 数）。
-  // 设为 0/undefined = 自动适配模型的实际 context size。
-  // 手动调小可加快索引速度（代价：降低跨 chunk 上下文效果）。
-  embedderLateChunkingContextSize?: number
-
   // Index only mode
   // Vector Store
   /**
@@ -211,15 +176,13 @@ export interface CodeIndexConfig {
 
   // Reranker configuration
   rerankerEnabled?: boolean
-  rerankerProvider?: 'ollama' | 'openai-compatible' | 'llamacpp' | 'llamacpp-llm' | 'qrranker' | 'semantic-highlight' | 'semantic-highlight'
+  rerankerProvider?: 'ollama' | 'openai-compatible' | 'llamacpp'
   rerankerOllamaBaseUrl?: string
   rerankerOllamaModelId?: string
   rerankerOpenAiCompatibleBaseUrl?: string
   rerankerOpenAiCompatibleModelId?: string
   rerankerOpenAiCompatibleApiKey?: string
   rerankerGgufPath?: string
-  rerankerGgufQrrankerPath?: string
-  rerankerGgufLlmPath?: string
   rerankerLlamaCppServer?: boolean
   rerankerLlamaCppServerBinPath?: string
   rerankerMinScore?: number
@@ -245,10 +208,8 @@ export interface CodeIndexConfig {
 
   // Highlighter configuration (semantic highlight / line-level filtering)
   highlighterEnabled?: boolean
-  highlighterProvider?: "semantic-highlight" | "llamacpp-llm" | "qrranker"
-  highlighterGgufPath?: string
+  highlighterProvider?: "llamacpp-llm"
   highlighterGgufLlmPath?: string
-  highlighterGgufQrrankerPath?: string
   highlighterTopK?: number
   highlighterMode?: "topk" | "threshold"
   highlighterThreshold?: number
@@ -267,15 +228,6 @@ export interface CodeIndexConfig {
   escalateMaxTokens?: number
   escalateForceAdvisor?: boolean | string
 
-  // QRRanker shared tuning: number of decode steps to average attention over.
-  // 0 = default (prefill-only, PURE_SYMBOL_LINE_PENALTY=0.01 cleans up symbol lines).
-  //     Safe default, no decode cost.
-  // 20+: prefill + N greedy decode steps, average their per-position kq_soft_max.
-  //      Better semantic focus, ~2.2x cost at N=20. See
-  //      docs/plans/260604-qrranker-highlight-penalty.md.
-  // Applied to both the highlighter (when provider=qrranker) and the reranker
-  // (when provider=qrranker). Use the same value for both.
-  qrrankerDecodeSteps?: number
 }
 
 /**
@@ -305,15 +257,6 @@ export type PreviousConfigSnapshot = {
   embedderOpenRouterBatchSize?: number
   embedderGgufPath?: string
   embedderLlamaCppGpuLayers?: number
-  embedderGgufLlmPath?: string
-  embedderGgufLlm2vecPath?: string
-  embedderConcurrency?: number
-  embedderPoolingMode?: "late-chunking" | "last-token" | "mean" | "qr-weighted"
-  embedderPoolingLayer?: "last" | number | string
-  embedderQueryPoolingLayer?: "last" | number | string
-  embedderLlmInstructionPrefix?: boolean
-  embedderUseChatTemplate?: boolean
-  embedderLateChunkingContextSize?: number
   qdrantUrl?: string
   qdrantApiKey?: string
   vectorStoreBackend?: 'qdrant' | 'sqlite'
@@ -323,15 +266,13 @@ export type PreviousConfigSnapshot = {
   hybridSearchDenseWeight?: number
   hybridSearchSparseWeight?: number
   rerankerEnabled?: boolean
-  rerankerProvider?: 'ollama' | 'openai-compatible' | 'llamacpp' | 'llamacpp-llm' | 'qrranker' | 'semantic-highlight'
+  rerankerProvider?: 'ollama' | 'openai-compatible' | 'llamacpp'
   rerankerOllamaBaseUrl?: string
   rerankerOllamaModelId?: string
   rerankerOpenAiCompatibleBaseUrl?: string
   rerankerOpenAiCompatibleModelId?: string
   rerankerOpenAiCompatibleApiKey?: string
   rerankerGgufPath?: string
-  rerankerGgufQrrankerPath?: string
-  rerankerGgufLlmPath?: string
   rerankerLlamaCppServer?: boolean
   rerankerLlamaCppServerBinPath?: string
   rerankerMinScore?: number
@@ -357,10 +298,8 @@ export type PreviousConfigSnapshot = {
 
   // Highlighter
   highlighterEnabled?: boolean
-  highlighterProvider?: "semantic-highlight" | "llamacpp-llm" | "qrranker"
-  highlighterGgufPath?: string
+  highlighterProvider?: "llamacpp-llm"
   highlighterGgufLlmPath?: string
-  highlighterGgufQrrankerPath?: string
   highlighterTopK?: number
   highlighterMode?: "topk" | "threshold"
   highlighterThreshold?: number
@@ -373,7 +312,6 @@ export type PreviousConfigSnapshot = {
   escalateProModel?: string
   escalatePort?: number
   escalateHost?: string
-  qrrankerDecodeSteps?: number
 }
 
 /**
@@ -420,15 +358,6 @@ export interface ConfigSnapshot {
   embedderOpenRouterBatchSize?: number
   embedderGgufPath?: string
   embedderLlamaCppGpuLayers?: number
-  embedderGgufLlmPath?: string
-  embedderGgufLlm2vecPath?: string
-  embedderConcurrency?: number
-  embedderPoolingMode?: "late-chunking" | "last-token" | "mean" | "qr-weighted"
-  embedderPoolingLayer?: "last" | number | string
-  embedderQueryPoolingLayer?: "last" | number | string
-  embedderLlmInstructionPrefix?: boolean
-  embedderUseChatTemplate?: boolean
-  embedderLateChunkingContextSize?: number
   qdrantUrl?: string
   qdrantApiKey?: string
   vectorStoreBackend?: 'qdrant' | 'sqlite'
@@ -438,15 +367,13 @@ export interface ConfigSnapshot {
   hybridSearchDenseWeight?: number
   hybridSearchSparseWeight?: number
   rerankerEnabled?: boolean
-  rerankerProvider?: 'ollama' | 'openai-compatible' | 'llamacpp' | 'llamacpp-llm' | 'qrranker' | 'semantic-highlight'
+  rerankerProvider?: 'ollama' | 'openai-compatible' | 'llamacpp'
   rerankerOllamaBaseUrl?: string
   rerankerOllamaModelId?: string
   rerankerOpenAiCompatibleBaseUrl?: string
   rerankerOpenAiCompatibleModelId?: string
   rerankerOpenAiCompatibleApiKey?: string
   rerankerGgufPath?: string
-  rerankerGgufQrrankerPath?: string
-  rerankerGgufLlmPath?: string
   rerankerLlamaCppServer?: boolean
   rerankerLlamaCppServerBinPath?: string
   rerankerMinScore?: number
@@ -470,10 +397,8 @@ export interface ConfigSnapshot {
 
   // Highlighter configuration
   highlighterEnabled?: boolean
-  highlighterProvider?: "semantic-highlight" | "llamacpp-llm" | "qrranker"
-  highlighterGgufPath?: string
+  highlighterProvider?: "llamacpp-llm"
   highlighterGgufLlmPath?: string
-  highlighterGgufQrrankerPath?: string
   highlighterTopK?: number
   highlighterMode?: "topk" | "threshold"
   highlighterThreshold?: number
@@ -486,5 +411,4 @@ export interface ConfigSnapshot {
   escalateProModel?: string
   escalatePort?: number
   escalateHost?: string
-  qrrankerDecodeSteps?: number
 }

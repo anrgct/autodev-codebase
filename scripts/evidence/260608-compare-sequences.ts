@@ -18,7 +18,7 @@
 
  */
 
-import { getLlama, QwenChatWrapper, LlamaChatSession, LlamaLogLevel } from "@realtimex/node-llama-cpp"
+import { getLlama, QwenChatWrapper, LlamaChatSession, LlamaLogLevel } from "node-llama-cpp"
 import { LlamaCppSummarizer } from "../../src/code-index/summarizers/llamacpp"
 import { createNodeDependencies } from "../../src/adapters/nodejs"
 import * as jsoncParser from "jsonc-parser"

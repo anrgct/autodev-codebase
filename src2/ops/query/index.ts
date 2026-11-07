@@ -54,7 +54,6 @@ export const queryParseStep: StepDeclaration<SearchInput, QuerySpec> = {
 export const TemplateParams = Schema.Struct({
   provider: Schema.String,
   modelId: Schema.optional(Schema.String),
-  enableLlmPrefix: Schema.optional(Schema.Boolean),
 });
 export type TemplateParams = Schema.Schema.Type<typeof TemplateParams>;
 
@@ -70,7 +69,7 @@ export const queryTemplateStep: StepDeclaration<QuerySpec, QuerySpec, TemplatePa
   run: (input, params) =>
     Effect.succeed({
       ...input,
-      text: resolveQueryPrefix(input.raw, params.provider as never, params.modelId, params.enableLlmPrefix),
+      text: resolveQueryPrefix(input.raw, params.provider as never, params.modelId),
     }),
 };
 

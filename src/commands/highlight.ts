@@ -61,7 +61,7 @@ function formatHighlightResults(
     return sum + r.result.lines.filter((l) => l.kept).length
   }, 0)
 
-  // Compute chunk scores per file (sum of per-line scores, consistent with QRRanker's sum of per-token scores)
+  // Compute chunk scores per file (sum of per-line keep scores)
   const chunkScores = results.map((r) => {
     return r.result.lines.reduce((sum, l) => sum + l.score, 0)
   })

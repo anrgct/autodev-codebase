@@ -148,7 +148,6 @@ const __getScriptDir__ = () => __dirname__(__fileURLToPath__(import.meta.url));
       }
       // Externalize native addons (must NOT be bundled)
       if (id === 'node-llama-cpp' || id.startsWith('node-llama-cpp/') ||
-          id === '@realtimex/node-llama-cpp' || id.startsWith('@realtimex/node-llama-cpp/') ||
           id.startsWith('@node-llama-cpp/') ||
           id === 'better-sqlite3' || id === 'sqlite-vec') {
         return true;
@@ -205,7 +204,6 @@ const __getScriptDir__ = () => __dirname__(__fileURLToPath__(import.meta.url));
       }
       // Externalize native addons (must NOT be bundled)
       if (id === 'node-llama-cpp' || id.startsWith('node-llama-cpp/') ||
-          id === '@realtimex/node-llama-cpp' || id.startsWith('@realtimex/node-llama-cpp/') ||
           id.startsWith('@node-llama-cpp/') ||
           id === 'better-sqlite3' || id === 'sqlite-vec') {
         return true;
@@ -229,7 +227,8 @@ const __getScriptDir__ = () => __dirname__(__fileURLToPath__(import.meta.url));
       commonjs(),
       typescript({
         tsconfig: './tsconfig.json',
-        rootDir: './src',
+        // CLI 入口会 import ../src2/**，因此 rootDir 必须覆盖 src 与 src2
+        rootDir: '.',
         noEmitOnError: false,
       }),
     ],

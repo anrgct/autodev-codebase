@@ -52,7 +52,6 @@ interface Search2Config {
   embedderModelId?: string;
   embedderModelDimension?: number;
   embedderLlamaCppGpuLayers?: number;
-  embedderLlmInstructionPrefix?: boolean;
   rerankerEnabled: boolean;
   rerankerProvider?: string;
   rerankerGgufPath?: string;

@@ -74,7 +74,7 @@ export function makeGenerateLlamacppFactory(args: {
       // load 本身是 native 粗粒度出口（模型装载），同样 uninterruptible（约束 #2）
       uninterruptibleNative(async () => {
         const { getLlama, LlamaLogLevel, LlamaChatSession, resolveChatWrapper } = await import(
-          "@realtimex/node-llama-cpp"
+          "node-llama-cpp"
         );
         try {
           const llama = await getLlama({ logLevel: LlamaLogLevel.disabled });

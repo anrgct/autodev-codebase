@@ -51,7 +51,7 @@ function deriveModelId(config: Index2Config): string {
   const ggufPath =
     config.embedderProvider === "llamacpp"
       ? config.embedderGgufPath
-      : undefined; // llamacpp-llm/llm2vec 留阶段 5 配置迁移时补
+      : undefined;
   if (ggufPath) {
     const basename = ggufPath.split("/").pop() || ggufPath;
     const name = basename.replace(/\.gguf$/i, "");

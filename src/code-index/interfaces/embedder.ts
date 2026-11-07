@@ -34,12 +34,6 @@ export interface IEmbedder {
   get poolingMode(): "late-chunking" | "last-token" | "mean" | "qr-weighted"
 
   /**
-   * Whether to apply instruction prefix on both query and document sides.
-   * Default false. Only effective for LLM-based embedders (llamacpp-llm).
-   */
-  enableLlmPrefix?: boolean
-
-  /**
    * Optional cleanup of allocated resources (e.g., GPU models, embedding contexts).
    * Called when the embedder is no longer needed to free VRAM and memory.
    */
@@ -64,8 +58,6 @@ export type AvailableEmbedders =
   | "vercel-ai-gateway"
   | "openrouter"
   | "llamacpp"
-  | "llamacpp-llm"
-  | "llm2vec"
 
 export interface EmbedderInfo {
   name: AvailableEmbedders

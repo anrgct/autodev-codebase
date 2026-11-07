@@ -6,15 +6,11 @@
     "codebase": "dist/cli.js"
   },
   "files": [
-    "dist/**/*",
-    "vendor/node-llama-cpp/**/*",
-    "scripts/deploy-llamacpp-patch.ts",
-    "vendor/llama-addon/binaries/**/*"
+    "dist/**/*"
   ],
   "scripts": {
     "dev": "npx tsx src/cli.ts",
     "build": "rollup -c rollup.config.cjs && chmod +x dist/cli.js",
-    "build:llamacpp": "node vendor/llama-addon/build.mjs",
     "type-check": "npx tsc -p tsconfig.json --noEmit",
     "mcp-server": "npx tsx src/cli.ts --serve --demo --port=3001",
     "test": "vitest run",
@@ -22,7 +18,7 @@
     "test:e2e": "npx vitest --config vitest.e2e.config.ts",
     "test:coverage": "vitest run --coverage",
     "push": "npm publish --access public",
-    "postinstall": "npm run build && npx tsx scripts/deploy-llamacpp-patch.ts"
+    "postinstall": "npm run build"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.13.1",
@@ -60,10 +56,10 @@
     "web-tree-sitter": "^0.23.0"
   },
   "dependencies": {
-    "@realtimex/node-llama-cpp": "0.163.0",
     "better-sqlite3": "^11.10.0",
     "effect": "^3.22.1",
     "h3": "^1.15.11",
+    "node-llama-cpp": "^3.22.3",
     "sqlite-vec": "^0.1.9",
     "tsx": "^4.20.3"
   }

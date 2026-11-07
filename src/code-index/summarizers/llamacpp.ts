@@ -1,5 +1,5 @@
 import { ISummarizer, SummarizerRequest, SummarizerResult, SummarizerInfo, SummarizerBatchRequest, SummarizerBatchResult } from "../interfaces"
-import { LlamaModel, LlamaChatSession, LlamaContext, LlamaContextSequence, resolveChatWrapper, ChatWrapper } from "@realtimex/node-llama-cpp"
+import { LlamaModel, LlamaChatSession, LlamaContext, LlamaContextSequence, resolveChatWrapper, ChatWrapper } from "node-llama-cpp"
 import { Logger } from "../../utils/logger"
 
 type LoggerLike = Pick<Logger, 'debug' | 'info' | 'warn' | 'error'>
@@ -9,7 +9,7 @@ interface FileSession {
   sequence: LlamaContextSequence
   sqIdx: number
   /** Snapshot of chat history containing only the system message, used to trim after each batch. */
-  systemOnlyHistory: import("@realtimex/node-llama-cpp").ChatHistoryItem[]
+  systemOnlyHistory: import("node-llama-cpp").ChatHistoryItem[]
 }
 
 export class LlamaCppSummarizer implements ISummarizer {

@@ -9,7 +9,7 @@
  * makeRerankLlamacppFactory({ ggufPath, ... }) 并注册，不改任何 ops 代码（CR-S20）。
  *
  * 约束 #3（native uninterruptible）：
- *   - direct 模式（默认）走 @realtimex/node-llama-cpp 的 native rankAll，每个粗粒度出口
+ *   - direct 模式（默认）走 node-llama-cpp 的 native rankAll，每个粗粒度出口
  *     （rerank）逐个用 uninterruptibleNative 包装；
  *   - server 模式走 llama-server 的 HTTP /v1/rerank，await 边界可中断，用 Effect.tryPromise。
  *
