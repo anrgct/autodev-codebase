@@ -101,7 +101,9 @@ export function makeEmbedQueryFactory(args: {
               wrapCall(async () => {
                 const r = await embedder.createEmbeddings([text]);
                 const vec = r.embeddings[0];
-                if (!vec) throw new Error("empty embedding");
+                // 空向量是同名不变量破口：embedder 对空/纯空白文本可能返回 []，
+                // 越过这里后 store 只用晦涩的维度不符报错（与 index 侧 warmup 校验对齐）
+                if (!vec || vec.length === 0) throw new Error("empty embedding");
                 return vec;
               }, deviceClass),
             fingerprint: args.backendId,

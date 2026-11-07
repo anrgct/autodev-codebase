@@ -18,6 +18,10 @@ import { makeStoreReadFactory } from "../../capability/backends/store-read";
 import { makeEmbedIndexFactory } from "../../capability/backends/embed-index";
 import { makeStoreWriteFactory, type LoadedStoreWrite } from "../../capability/backends/store-write";
 import {
+  makeGenerateLlamacppFactory,
+  makeGenerateRemoteFactory,
+} from "../../capability/backends/generate";
+import {
   queryParseStep,
   queryTemplateStep,
   queryEmbedStep,
@@ -25,7 +29,10 @@ import {
   hitRerankStep,
   hitSpanScoreStep,
   resultAssembleStep,
+  hitMergeRrfStep,
 } from "../../ops";
+import { generateSummarizeStep, queryRewriteStep, queryExpandStep } from "../../ops/generate";
+import { twoHopInitStep, twoHopMergeStateStep } from "../../ops/two-hop";
 import { enumerateStep, watchStep, pruneStep } from "../../ops/corpus";
 import { parseStep, embedStep, storeStep, markCompleteStep } from "../../ops/index-ops";
 import { collectStepFor, fromIterableStepFor } from "../../ops/util";
@@ -49,6 +56,13 @@ export function makeDefaultStepRegistry(): StepRegistry {
     hitRerankStep,
     hitSpanScoreStep,
     resultAssembleStep,
+    // 阶段 3：generate 域 / two-hop 域 / hit.mergeRrf
+    generateSummarizeStep,
+    queryRewriteStep,
+    queryExpandStep,
+    twoHopInitStep,
+    twoHopMergeStateStep,
+    hitMergeRrfStep,
   ]);
   return r;
 }
@@ -67,6 +81,26 @@ export interface RerankerBackendConfig {
   readonly minScore?: number;
 }
 
+/** Generate 后端配置（阶段 3：两跳 summarize/rewrite；P3-D6） */
+export type GeneratorBackendConfig =
+  | {
+      readonly provider: "llamacpp";
+      readonly backendId: string;
+      readonly modelPath: string;
+      readonly gpuLayers?: number;
+      readonly temperature?: number;
+      readonly maxTokens?: number;
+    }
+  | {
+      readonly provider: "openai-compatible" | "ollama";
+      readonly backendId: string;
+      readonly baseUrl: string;
+      readonly modelId: string;
+      readonly apiKey?: string;
+      readonly temperature?: number;
+      readonly maxTokens?: number;
+    };
+
 /**
  * 构建 AppLayer（不含 StoreRead —— StoreRead 需运行期 dbPath，由 Surface 创建）。
  *
@@ -79,6 +113,8 @@ export function makeAppLayer(args: {
   reranker?: RerankerBackendConfig;
   /** sqlite DB 路径（StoreRead 读旧索引） */
   dbPath: string;
+  /** Generate 后端（阶段 3；缺省不注册——仅 search.default 可用） */
+  generator?: GeneratorBackendConfig;
 }): AppLayer {
   const registry = makeDefaultStepRegistry();
   const backendRegistry = makeBackendRegistry();
@@ -100,6 +136,35 @@ export function makeAppLayer(args: {
       name: "rerank.default",
       role: Roles.Rerank,
       backend: args.reranker.backendId,
+    });
+  }
+
+  // Generate backend（阶段 3，P3-D6：native uninterruptible / remote tryPromise）
+  if (args.generator) {
+    const g = args.generator;
+    const factory =
+      g.provider === "llamacpp"
+        ? makeGenerateLlamacppFactory({
+            backendId: g.backendId,
+            modelPath: g.modelPath,
+            gpuLayers: g.gpuLayers,
+            temperature: g.temperature,
+            maxTokens: g.maxTokens,
+          })
+        : makeGenerateRemoteFactory({
+            backendId: g.backendId,
+            provider: g.provider,
+            baseUrl: g.baseUrl,
+            modelId: g.modelId,
+            apiKey: g.apiKey,
+            temperature: g.temperature,
+            maxTokens: g.maxTokens,
+          });
+    backendRegistry.register(factory);
+    profileTable.bind({
+      name: "generate.default",
+      role: Roles.Generate,
+      backend: g.backendId,
     });
   }
 

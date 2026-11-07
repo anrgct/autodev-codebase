@@ -31,6 +31,14 @@ export interface BackendFactory {
   readonly instanceKey: (profile: Profile) => string;
   readonly load: (profile: Profile) => Effect.Effect<unknown, DomainError>;
   readonly dispose: (model: unknown) => Effect.Effect<void, never>;
+  /**
+   * 实例级并发许可数（P3-D7 第三层：单实例同时几个调用在跑）。
+   * 后端实现申报——能力事实非用户配置：native（llamacpp 单 compute context）=1，
+   * 远程后端可声明更高。缺省 1（保守正确）。
+   * ModelPool 在实例 entry 上建 Semaphore，单次调用期间持有（lease 引用计数
+   * 只管访问权，不管调用互斥——两者职责不同）。
+   */
+  readonly permits?: number;
 }
 
 export class BackendRegistry {

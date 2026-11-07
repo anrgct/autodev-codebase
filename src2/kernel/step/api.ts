@@ -19,7 +19,7 @@ import type { Effect, Stream } from "effect";
 import type * as Schema from "effect/Schema";
 import type { ContractDef } from "../../contracts/contract";
 import type { StreamOf } from "../../contracts/stream";
-import type { RunFacts } from "../../contracts/runfacts";
+import type { RunFacts, PublishDecl } from "../../contracts/runfacts";
 import type { DomainError } from "../../probes/schema-proto";
 import type { Role } from "../../capability/roles";
 
@@ -77,6 +77,16 @@ export interface StepDeclaration<In = unknown, Out = unknown, P = unknown, R = n
   readonly defaultPinned: boolean;
   /** 声明种类（阶段 2 起区分单值/流式；缺省 "step" 保持阶段 1 声明兼容） */
   readonly mode?: StepMode;
+  /**
+   * 读取声明（设计 §5.5 / P3-D3）：步骤运行时经 facts.get 消费的键。
+   * PlanCompiler 校验每个键在该节点之前必被发布（可达性）。
+   */
+  readonly reads?: ReadonlyArray<string>;
+  /**
+   * 发布声明（设计 §5.5 / P3-D3）：步骤成功后 Fold 按投影从输出取值写入 facts。
+   * 同键重复发布 → 编译期错误；Region body/branch 内禁止 publishes。
+   */
+  readonly publishes?: ReadonlyArray<PublishDecl>;
   readonly run: StepFn<In, Out, P, R>;
 }
 
@@ -101,6 +111,10 @@ export interface PipeDeclaration<In = unknown, Out = unknown, P = unknown, R = n
   readonly onFailure: OnFailure;
   readonly emits: ReadonlyArray<string>;
   readonly defaultPinned: boolean;
+  /** 读取声明（同 StepDeclaration；流式步骤可读不可发布） */
+  readonly reads?: ReadonlyArray<string>;
+  /** 发布声明（同 StepDeclaration；流式步骤声明了会被编译期拒绝） */
+  readonly publishes?: ReadonlyArray<PublishDecl>;
   /** 方法语法（非箭头属性）：利用参数双变让具体声明可赋值给 any 擦除型 */
   run(input: Stream.Stream<In, DomainError, R>, params: P, facts: RunFacts): Stream.Stream<Out, DomainError, R>;
 }

@@ -251,9 +251,11 @@ type RegionNode<I, O> =
 所有 Region 必须满足：
 
 - 单一输入、单一输出；
-- 子体仍是 Sequence 或已注册 Plan；
+- 子体仍是 Sequence 或已注册 Plan（子体项可以是步骤声明，也可以是已构造的 Region 节点）；
 - 嵌套深度有配置上限，默认 4；
 - 没有任意 `goto`、回边或跨 Region alias；
+- 结构上恒为 `pinned`（`pinned: true`）：Region 是模板骨架，patch 的 `remove`/`replace` 不得改动它（策略/参数仍可经
+  `setPolicy` 与 `<regionId>:<slot>` 寻址覆盖）；
 - 预算、错误传播和 artifact 归属在 Region 边界明确；
 - 编译后对应结构化 Fiber 树，父 Region 结束时不能遗留子 Fiber。
 
@@ -294,7 +296,7 @@ interface FocusBinding {
 - 至少存在一个终止规则；
 - 每轮状态必须满足同一 State 契约；
 - 终止决策包含规则、观测值、迭代次数和剩余预算；
-- 每轮 artifact 使用 `regionId.iteration.stepId` 稳定命名；
+- 每轮 artifact 使用 `regionId[轮次]:body/stepId` 稳定命名（与同一步骤的报告 nodeId 同名，见 §6.3 寻址语法）；
 - `BudgetExhausted` 是可追溯的正常终止结果，不伪装成成功且不静默丢弃原因。
 
 ### 4.6 FanOutRegion
@@ -330,7 +332,7 @@ interface SubPlanRegion<I, O> {
 }
 ```
 
-SubPlan 不共享可变局部状态。父子计划共享 RunContext、预算账本、ModelPool 和根 trace，但拥有独立的报告路径与 artifact 命名空间。
+SubPlan 不共享可变局部状态。父子计划共享 RunContext、预算账本、ModelPool 和根 trace，但拥有独立的报告路径与 artifact 命名空间（子计划内步骤的报告名以 `<regionId>:subplan/` 为前缀，如 `call-to-search:subplan/query.parse`）。
 
 编译器必须检测直接或间接递归引用。普通 SubPlan 循环是错误；需要循环时必须使用带硬预算的 LoopRegion。
 
@@ -473,6 +475,9 @@ Builder 的输出是唯一 Plan 表示，不另外维护一份手写执行代码
 
 Patch 不支持条件表达式、变量、脚本和任意连边。条件行为应由已注册 Step、Plan 模板或受限 Region 表达。
 
+`remove` / `replace` 只对**非 pinned**节点生效；Region 节点结构上恒为 `pinned`（§4.4），对它一律拒绝（`cannot modify pinned node`）——
+改 Region 的策略用 `setPolicy`，改其内部节点/槽位用 `<regionId>:<slot>/…` 寻址（§6.3）。
+
 配置示例：
 
 ```jsonc
@@ -493,12 +498,21 @@ Patch 不支持条件表达式、变量、脚本和任意连边。条件行为�
 
 ### 6.3 稳定寻址
 
-节点使用层级路径寻址，例如：
+节点使用层级路径寻址，斜杠 `/` 分段，冒号 `:` 标记 Region 槽位：
 
 - `retrieve`
-- `multi-hop/body/rewrite`
-- `variants/branch/retrieve`
-- `call-to-search/subplan/search/rerank`
+- `multi-hop:body/query.rewrite`
+- `variants:branch/retrieve`
+- `call-to-search:subplan/search/rerank`
+- `multi-hop:init`（槽位本身是目标）、`multi-hop:terminate/gainBelow`（终止规则，仅 remove）
+
+槽位名是闭集：`body`、`branch`、`init`、`expand`、`reduce`、`terminate`、`subplan`。
+
+为什么槽位不写成独立分段（`multi-hop/body/rewrite`）：节点 id 是点分命名（`query.rewrite`、
+`twohop.mergeState`），独立分段会让 `body` 看起来像一个节点 id，点号后缀（`multi-hop.body/rewrite`）
+又与 id 自身的 `.` 同形。`:` 不出现在节点 id、契约标签（`query.spec@1`）与投影路径（`$.currentQuery`）中，
+所以「段里带 `:` ⇒ `<regionId>:<slot>`」无歧义：非尾段必须带槽位，尾段带槽位即槽位本身是目标。
+语法与分析器实现在 `src2/kernel/patch/path.ts`（唯一来源，生产者用其 helper 构造路径）。
 
 模板升级不得无提示地改变已有路径。Plan 的 major version 变化允许破坏路径；minor version 只能新增非冲突节点或参数。
 

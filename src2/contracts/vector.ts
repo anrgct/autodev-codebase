@@ -3,9 +3,12 @@
  *
  * query.embed (QuerySpec → VectorBatch) 是搜索前置段的终点。
  * 查询侧 vectors.length === 1（单查询单向量）；保留 batch 形状为索引侧（阶段 2）预留。
+ *
+ * @2（P3-D5 / D17 清偿）：移除内嵌 query 字段——上游 QuerySpec 改由 RunFacts
+ * 传递（query.parse 发布 query.spec@1，消费者 reads）；契约是内存形状非磁盘格式，
+ * 索引数据不受影响。
  */
 import { Schema } from "effect";
-import { QuerySpec } from "./query";
 
 export const VectorBatch = Schema.Struct({
   /** 嵌入向量（查询侧长度为 1） */
@@ -20,11 +23,6 @@ export const VectorBatch = Schema.Struct({
    * 注意：当前值为 backendId，不是完整 Profile 指纹——待阶段 4 改为真实身份。
    */
   profileFingerprint: Schema.optional(Schema.String),
-  /**
-   * 关联查询（D17 stopgap：RunFacts 阶段 3 落地前，retrieve 需要它组织检索与 HitSet.query，
-   * 设计 §5.5。RunFacts 接管后移除并 bump vector.batch@2）。索引侧（阶段 2）不携带。
-   */
-  query: Schema.optional(QuerySpec),
 });
 export type VectorBatch = Schema.Schema.Type<typeof VectorBatch>;
 
@@ -33,13 +31,11 @@ export function makeQueryVector(
   vector: number[],
   sourceQuery: string,
   profileFingerprint: string | undefined,
-  query: QuerySpec,
 ): VectorBatch {
   return {
     vectors: [vector],
     sourceQuery,
     dimension: vector.length,
     profileFingerprint,
-    query,
   };
 }

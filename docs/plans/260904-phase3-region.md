@@ -2,7 +2,7 @@
 
 > 类型：Task Doc - 阶段 3  
 > 日期：2026-09-04  
-> 状态：待实施（文档就绪）  
+> 状态：✅ 已完成（2026-09-05，验收 35/35 + src2 单测 138/138 + e2e 跑通）  
 > 上游：[`260810-kernel-refactor-tasks.md`](./260810-kernel-refactor-tasks.md)  
 > 设计：[`260801-composable-effect-kernel-design.md`](./260801-composable-effect-kernel-design.md)  
 > 前序：[phase1](./260810-phase1-linear-kernel.md) · [phase2](./260810-phase2-index-watch-decouple.md)
@@ -106,7 +106,22 @@ src2/
 
 ## 运行观测
 
-_待实施后记录。观测模板：two-hop 每轮终止决策/耗时/artifact；multi-query 并发数与 RRF 合并；modelLoads（验证 P3-D1：two-hop 下 embed 重载次数 ≈ 迭代数，报告可见）；peakConcurrency 接线。_
+**Fake 层验收（`scripts/evidence/260904-phase3-acceptance.ts`，38/38）**：
+
+- two-hop（hopLimit=2，Fake Generate 预设改写）：第 2 轮 retrieve 收到改写后查询向量（[1]→[2]）；终止四元组 `{rule: hopLimit, observed: 2/2, iterations: 2, remainingBudget}`；每轮 artifact `multi-hop.{1,2}.*` 命名稳定，`--trace-content` 下 rewrite artifact 可读出预设改写文本；
+- P3-D1 观测：`modelLoads=7`（2轮 × (embed 1 + generate 2) + rerank 1）——per-step lease 语义下 summarize/rewrite 两次独立加载 generate 模型（immediate 驱逐的已知代价，报告可见，不设门槛）；
+- C-5 退化等价：maxIterations=1 与 search.default 同 Fake 后端命中集合完全一致；
+- C-6：iterations 预算=1 → 第 2 轮前正常终止，control.degraded=true（不伪装 success），terminations 记录 `budget.iterations`；
+- 取消：race 外部信号中断于第 2 轮，loads=disposes（lease 全归还）、pool 引用计数 0、四态报告（cancelled）可生成；
+- multi-query：runMax=2 + 声明 8 → clamp {declared:8, effective:2} 入 control，peakConcurrency ≤ 2；bestEffort 失败分支剔除但报告记录 `variants.branch.N.failed`。
+
+**e2e（demo2，真实 llamacpp embed + Qwen3.5-0.8B generate + reranker）**：
+
+- `search2 "索引与向量检索" --plan two-hop --report --trace-content`（2026-09-18 复跑刷新；路径写法按 2026-09-20 寻址语法改写）：status=success，durationMs=11491；`modelLoads=7`、`evictions=7`、`peakConcurrency=1`（2 轮 × (embed 1 + generate 2) + rerank 1，per-step lease 可见）；结果 10 命中 / 4 文件；steps 路径化（`multi-hop[1]:body/query.embed`…`multi-hop[2]:body/twohop.mergeState` → `hit.rerank` → `result.assemble`）；artifacts 与 step 同名（`multi-hop[1]:body/{query.embed,retrieve.hybrid,generate.summarize,query.rewrite,twohop.mergeState}`、`multi-hop[2]:body/…`；`--trace-content` 下内容可读）。
+  - 终止决策：`{rule: gainBelow, observed: "0.0000<0.1", iterations: 2, remainingBudget: "unlimited", kind: "normal"}`——第 1 轮不再触发 enoughHits（修复前为 `{rule: enoughHits, observed: "10>=10", iterations: 1}`，阈值 10 ≤ limit，第 1 轮即收敛、循环退化为单跳；2026-09-10 已修为模板默认 `2×DEFAULT_LIMIT=40` + Surface 按实际 limit 派生 `2×validateLimit`），第 2 轮无新增命中（gain=0）由 gainBelow 正常终止。~~本机 embed 环境故障：查询向量维度 0 ≠ 索引 768，与本次改动无关~~ —— 实为 two-hop 第 2 轮空改写（Qwen3.5 thinking 截断），2026-09-11 已修复（见修订记录）。
+- `search2 "semantic search" -p demo --plan two-hop --max-iterations 2 --report --trace-content`（2026-09-20，寻址语法变更后 e2e 复验）：EXIT=0，status=success；termination `{rule: hopLimit, iterations: 2}`；`modelLoads=7`；steps 与 artifacts **同名**（`multi-hop:init`、`multi-hop[1]:body/*`、`multi-hop[2]:body/*`、`hit.rerank`、`result.assemble`）。同批复验 `--plan multi-query`：status=success，`variants:expand` / `variants[0]:branch/{query.embed,retrieve.hybrid}` / `variants[1]:branch/*` / `variants:reduce`。
+- `search2 "semantic search" --plan multi-query --report`：status=success，peakConcurrency=2，branch 步骤 `variants[i]:branch/query.embed`；
+- demo（search.default / two-hop --max-iterations 1）均跑通无回归。
 
 ---
 
@@ -221,11 +236,11 @@ _待实施后记录。观测模板：two-hop 每轮终止决策/耗时/artifact�
 - [ ] `PlanNode = StepNode | RegionNode`；builder 支持构造 Region 节点（类型累积或显式构造函数）
 - [ ] `compiler/region.ts` + `compiler/focus.ts`：单入单出校验、嵌套深度 ≤4（可配置）、focus lens 生成与契约精确相等校验、write 冲突检测、maxIterations 必填 >0、至少一条 TerminationRule
 - [ ] SubPlan 引用解析 + 直接/间接递归检测（引用图 DFS，普通循环 = 编译错误）
-- [ ] 稳定寻址：层级路径（`multi-hop/body/rewrite`、`variants/branch/retrieve`），patch 路径解析兼容
+- [ ] 稳定寻址：层级路径（`multi-hop:body/rewrite`、`variants:branch/retrieve`，`:` 标记槽位），patch 路径解析兼容
 - [ ] 单测：各编译期错误路径全覆盖（含 P3-D2 单路径是否够用的试金石验证）
 
 ### Wave 3: Region 执行（fold 扩展）
-- [ ] LoopRegion 执行器：迭代求值（per-step lease，P3-D1）、每轮后终止评估（P3-D4 四元组）、BudgetExhausted 正常终止路径、每轮 artifact `regionId.iteration.stepId`、project 投影（State → Out，§4.5 字段）、Facts 作用域 push/pop（body 内禁 publishes，P3-D3）
+- [ ] LoopRegion 执行器：迭代求值（per-step lease，P3-D1）、每轮后终止评估（P3-D4 四元组）、BudgetExhausted 正常终止路径、每轮 artifact `regionId[轮次]:body/stepId`、project 投影（State → Out，§4.5 字段）、Facts 作用域 push/pop（body 内禁 publishes，P3-D3）
 - [ ] FanOutRegion 执行器：expand → 有界并发分支（父监督）→ reduce；failureMode 三态；分支数 = min(Region 声明, runMax) 运行期 clamp（P3-D7）
 - [ ] RunContext.maxConcurrency（runMax，默认 8）+ 编译期 clamp 步骤 params.concurrency；每层 clamp 不嵌套计费（禁做全局信号量，死锁论证见 P3-D7）；clamp 声明值 vs 生效值进 explain
 - [ ] ModelPool 实例级 Semaphore（BackendFactory 申报 permit，native 默认 1、远程可更高；单次调用期间持有）；RunReport peakConcurrency 接线（FanOut 分支计数 + Semaphore 峰值）
@@ -277,13 +292,139 @@ _待实施后记录。观测模板：two-hop 每轮终止决策/耗时/artifact�
 
 ## 实施记录
 
-_待实施。_
+**2026-09-05 实施（7 个 Wave 一次性连续交付，每 Wave 过 type-check + src2 单测门）**：
+
+### 交付清单对照
+
+| 任务项 | 落点 | 状态 |
+|---|---|---|
+| Loop/FanOut/SubPlan + RegionNode | `kernel/plan/region.ts`、`step/node.ts`（PlanNode union）、`plan/builder.ts`（.loop/.fanOut/.subPlan） | ✅ |
+| focus adapter 生成与契约校验 | `compiler/focus.ts`（lens + D12 精确相等 + write 冲突） | ✅ |
+| RunFacts 发布/读取/可达性 | `contracts/runfacts.ts`（作用域链）、compiler 可达性校验、fold 统一发布 | ✅ |
+| Generate 后端 | `capability/backends/generate.ts`（llamacpp native uninterruptible / remote tryPromise） | ✅ |
+| setPolicy patch | `patch/schema.ts` + `patch/apply.ts`（applyRegionPolicy）+ CLI flags | ✅ |
+| Region 预算/取消/报告/artifact | `compiler/exec.ts`（runLoop/runFanOut/runSubPlan）、`report/*`（terminations/clamps/peakConcurrency/artifact content） | ✅ |
+| search.two-hop / search.multi-query | `plans/search-two-hop.ts`、`plans/search-multi-query.ts` | ✅ |
+| SubPlan 递归 + 深度限制 | compiler 编译栈递归检测 + baseDepth 累计（默认 4） | ✅ |
+| BudgetLedger iterations | `runtime/run-context.ts` | ✅ |
+| 三层并发控制 | exec（FanOut 运行期 clamp）+ compiler（params.concurrency 编译期 clamp）+ ModelPool（实例 Semaphore，BackendFactory.permits） | ✅ |
+
+### 实施裁定与设计偏离（均为可追溯决策）
+
+1. **P3-D3 语义精化——body 内 publishes 为 inert 而非编译期错误**：启动前评审的"body/branch 内禁止 publishes"若实现为硬错误，则 query.embed（声明发布 query.vector@1）无法进入循环体，与 D19/CR-S12（复用 search.default 同款步骤实现）直接冲突。裁定：**复用优先，发布惰性化**——带 publishes 声明的步骤可在 body/branch 内使用，但其发布不进入 facts（执行器 suppressPublish）；编译器保证 body 内发布不进入顶层可达性集（外部 reads 它仍报"reads unpublished"，不产生运行期 undefined）。FanOut 分支执行经 runUnits(suppressPublish=true)，Loop body 语义同理。
+2. **LoopRegion 增加 init 字段（设计 §4.5 未列）**：two-hop 的 Region 输入是 query.spec@1 而 State 是 twohop.state@1，需要显式初始化步骤（`twohop.init`）。mergeState 以 focus `{read:"$.", write:"$."}` 表达"回写完整 State"（P3-D2 的根路径语义）。project 为 State 字段路径（输出契约精确相等校验）。
+3. **enoughHits 观测字段兼容两种形状**：数组（.length）或 HitSet（.hits.length）——two-hop 的累计命中是 HitSet 形状。
+4. **FanOut expand 按设计 §4.6 结构落地**（Region 数据字段/单步槽位，报告路径 `variants:expand`），§12.3 图中 query.expand 在 Region 外的画法是概念层表达。
+5. **SubPlan 深度累计**：引用层计入 Region 嵌套深度（compilePlan baseDepth 链传）；纯步骤子计划链同样受深度约束（compilePlan 入口检查）。Loop body / FanOut branch 内允许嵌套 Region（lens 对 RegionNode 的 input/output 同样做精确相等校验）。
+6. **two-hop 状态步骤布局**：task doc 模块树未列状态步骤文件；实现在 `ops/two-hop/index.ts`（twohop.init / twohop.mergeState，含 gain 计算语义：gain = 本轮新增不重复命中/本轮命中数，无新增 → 0）。
+7. **ModelPool 实例 Semaphore 经 Proxy 包装**：模型对象上 Effect 返回的方法包 `withPermits(1)`（permit 获取/释放点记账 peakCalls）；非函数属性透传；dispose 收原始实例。native 缺省 permits=1，generate remote 申报 4。
+8. **编译期 clamp 泛型化**：步骤 params 含数值 `concurrency` 字段且 > runMax → 收敛并记入 CompiledPlan.clamps（进 explain）。当前无步骤声明该参数，机制就位并有单测（P3-D7 ① 的前瞻实现）。
+
+### 已知缺口（不阻塞阶段 3 验收，记录待清偿）
+
+- **BudgetLedger 的 calls/tokens 记账未接线**：iterations 维度已接线（Loop 每轮消费，C-6 验收口径），calls/tokens/cost 维度无人记录（后端调用包装处未埋点）。阶段 4/5 需要预算验收时在 ModelPool 调用代理处接线。
+- **Musique 召回评测**：留阶段 4（评测脚本迁移为 patch→运行→读 RunReport 模式）。
+- **hit.spanScore**：保持骨架状态（provider 迁移在阶段 4，本阶段未动）。
+
+### 回归结果
+
+- src2 单测：**138/138**（新增 runfacts 14 + region 21 + region-exec 20 + generate-ops 16 + policy 9，修正若干）
+- phase1 验收：**27/27**；phase2 验收：**18/18**；阶段 3 验收：**35/35**
+- type-check 全绿；demo/demo2 e2e（default/two-hop/multi-query）跑通
 
 ---
 
 ## 修订记录
 
-- 2026-09-05（三）：启动前评审补强（对齐 phase2 惯例）：① P3-D3 补 Region body/branch 内禁止 publishes（Loop 多轮/FanOut 多分支与"同键重复发布编译期错误"的冲突是设计 §5.5 未覆盖的语义空白）及 facts 不可变 ⇒ 尾部步骤读原始查询的推论；② P3-D4 补 LoopBudget → BudgetLedger 收敛（不做独立账本）；③ Wave 3 补 Loop project 投影与 SubPlan patches 透传（设计 §4.5/§4.7 字段遗漏）；④ Wave 5 注明 body 比设计 §12.2 多 query.embed 的理由；⑤ P3-D2 开放点收窄为预判方案 + 试金石确认；⑥ query.expand 标注规则式先行。
+- 2026-09-20（遗留清偿）：修掉「2026-09-18（补）」条目里记录的两处缺口（方向相反：一个“设计说不许、实现拦不住”，一个“设计说能、构造不出来”）。
+
+  ① **Region 结构保护**：`LoopRegion`/`FanOutRegion`/`SubPlanRegion` 增加 `readonly pinned: true`（结构恒真，不是可配置项），
+  由 `loopRegionNode`/`fanOutRegionNode`/`subPlanRegionNode` 统一置位；`explain` 改为读 `r.pinned` 而不再硬编码。
+  现在 `remove`/`replace` 打 Region（顶层或嵌套路径）一律报 `cannot modify pinned node: <id>`；`setPolicy`/`setParams`（含 `<region>:<slot>`）不受影响。
+  修前实测：同型链 `passA → call-inner(subPlan) → passB` 上 `remove`/`replace call-inner` 均静默生效，`remove multi-hop` 只靠契约链报错。
+
+  ② **Region 嵌 Region 可构造**：`loop.body` / `fanOut.branch` 的参数类型从 `ReadonlyArray<AnyStepDeclaration>` 放宽为
+  `ReadonlyArray<RegionChild>`（`AnyStepDeclaration | PlanNode`，已是节点则原样收下）：新增 `bodyNodes` 归一化，
+  并把 Region 节点构造抽为模块级 `loopRegionNode` / `fanOutRegionNode` / `subPlanRegionNode`（`builder` 三个方法委托同一实现，
+  input 由调用方显式给出即可在 body 里嵌套）。修前：`body: [fanOutRegionNode]` 在 tsc 报
+  `Type 'PlanNode' is not assignable to type 'AnyStepDeclaration'`；修后：Loop body 内嵌 FanOut 能编译 *且能执行*。
+
+  **验证**：type-check 绿；src2 单测 **455/455**（`region.spec.ts` +4：嵌套编译 / Region remove·replace 拒绝 / 嵌套 Region remove 拒绝 /
+  嵌套 Region 的 setPolicy·setParams；`region-exec.spec.ts` +1：Loop body 内嵌 FanOut 执行，artifact `outer[1]:body/variants`、
+  步骤名 `outer[1]:body/variants[0]:branch/t.embed`）；阶段 3 验收 **38/38**（phase1 27/27、phase2 18/18）；demo e2e `--plan two-hop` EXIT=0/status=success。
+
+- 2026-09-20（寻址语法 + 报告名统一）：patch 层级路径改为**冒号标记槽位**——`multi-hop/body/rewrite` → `multi-hop:body/rewrite`，
+  `multi-hop/terminate/gainBelow` → `multi-hop:terminate/gainBelow`，`variants/expand` → `variants:expand`。动机：
+  节点 id 是点分命名（`query.rewrite` / `twohop.mergeState`），原语法里 `body` 作为独立分段容易被误读为节点 id，
+  而点号后缀（`multi-hop.body/x`）与 id 自身的 `.` 同形；`:` 不出现在 id、契约标签（`query.spec@1`）、投影路径
+  （`$.currentQuery`）中，故“段里带 `:` ⇒ `<regionId>:<slot>`”无歧义（非尾段必带槽位；尾段带槽位即槽位本身是目标）。
+
+  **实现**：新增 `src2/kernel/patch/path.ts`（`parsePlanPath` 唯一语法来源 + `regionSlotPath`/`terminateRulePath` 生产者 helper，
+  槽位闭集校验在解析期报错并列合法集合）；`patch/apply.ts` 三个入口（node op / setParams / setPolicy）改为消费解析结果，
+  去掉原先分散在 3 处的 `split("/")`（含 join 与错误消息）；`search-two-hop.ts` 的 `disableRules` 改用 `terminateRulePath` helper。
+
+  **报告名统一**（同一语法，不留两套写法）：`explain` 的 `node.path` 与运行期报告路径同时改为寻址语法，
+  轮次/分支下标写为 `<regionId>[i]:<slot>/…`：
+  - steps nodeId：`multi-hop[1]:body/query.embed`、`variants[0]:branch/retrieve.hybrid`、`multi-hop:init`、`call-to-search:subplan/query.parse`；
+  - artifacts 名字与**同一步骤的 nodeId 完全相同**（原先 `multi-hop.1.query.embed` 是第三种写法，现合并为一种，报告内可直接关联）；
+  - bestEffort 失败分支 artifact：`variants[0]:branch.failed`（非步骤产出，保留 `.failed` 标记）。
+  `explain` 的 `path` 因此可直接复制为 `patch.node`（顶层步骤仍是纯 id）。
+
+  **顺带收紧**：`setParams` 直接落在 Region 上（如 `{node:"multi-hop"}`）原先静默给 Region 塞一个 `params` 字段，
+  现在报 `needs a slot`；`setPolicy` 目标是槽位、`remove <region>:init` 这类“把槽位当节点”的写法全部有直白错误。
+
+  **迁移成本**：设计 §6.2 的“配置文件写 patches”（`plans.search.patches`）尚未实现，磁盘无存量路径，patch 只来自
+  代码/CLI flags，因此无需兼容层；设计 §6.3 已改为新语法并补动机说明。
+
+  **验证**：type-check 绿；src2 单测 **450/450**（`region.spec.ts` +6：未知槽位 / 旧斜杠语法拒绝 / 尾段停在槽位 /
+  setParams 落在 Region / setPolicy 落在槽位 / SubPlan 透传 setParams）；阶段 3 验收 **38/38**（phase1 27/27、phase2 18/18 无回归）；`--explain` 实测
+  `search2 x -p demo --plan two-hop --explain --disable-rule "gainBelow,enoughHits"` → patches `setPolicy,remove,remove`，
+  policy 只剩 `maxIterations=3`（gainBelow 已删），路径输出 `multi-hop:body/query.embed`；e2e（demo 真实模型）two-hop 与 multi-query 均 EXIT=0/status=success，报告名见「运行观测」。
+
+- 2026-09-18（观测）：刷新「运行观测」的 demo2 two-hop e2e 记录。原 `modelLoads=4 / iterations=1` 是 enoughHits 阈值修复前的观测，本次复跑实测 `{rule: gainBelow, observed: "0.0000<0.1", iterations: 2, kind: normal}`、`modelLoads=7 / evictions=7 / peakConcurrency=1`、10 命中/4 文件，去除 `**待复跑刷新**` 标记。
+
+- 2026-09-18（修复）：修复 two-hop e2e 的 native SIGSEGV（exit 134）——`generate` 后端 `complete()` 在 `prompt` 后立即销毁 sequence/context，与 `LlamaChatSession` 在 `prompt` 的 `finally` 里 **fire-and-forget** 的 `void sequence.takeCheckpoint()` 后台 worker 竞态。SWA/hybrid 模型（`needsCheckpoints=true`，demo 的 Qwen3.5-0.8B 属此类）的该 worker 在 libuv-worker 线程执行 `llama_context::state_seq_get_data` 时访问已被释放的 context → use-after-free → SIGSEGV，被 `cli.ts` 的 SIGSEGV handler `process.abort()`（exit 134）。
+
+  **证据**：macOS 崩溃报告（`~/Library/Logs/DiagnosticReports/node-*.ips`）crashing thread `libuv-worker` → `AddonContextSequenceCheckpointInitWorker::Execute()` → `llama_context::state_seq_get_data` → `llama_io_write_host::~llama_io_write_host()`（`cli.ts` 的 handler 只打印 node 帧，真实 addon 帧只在 `.ips` 可见）；另用“仅存内存、SIGSEGV 时同步写出”的调用历史定位到崩溃前最后一条为 `summarize: seq-disposed → generate.llamacpp:model-dispose-start`，即崩在 **summarize**（每轮第一个 generate 调用）的 `context.dispose()`，此时 rewrite 尚未开始。**非** ModelPool 异步驱逐（`Effect.runFork(dispose)`）所致——按该方向修改并复现失败后已回退（该改动未保留）。
+
+  **修复**：`src2/capability/backends/generate.ts` `complete()` 在 `prompt` 之后、dispose 之前 `await sequence.takeCheckpoint()`——它与那句 fire-and-forget 走同一把 context `withLock`，排队在后台任务之后，从而排空在途 checkpoint 再销毁；`hasCheckpoint` 命中时该方法早返回，不新建也不清除任何 checkpoint。排空失败不阻断生成（try/catch，非关键路径）。
+
+  **验证**：`search2 "semantic search" -p demo --plan two-hop --max-iterations {2,3} --report --trace-content` 连续多次 EXIT=0（修复前稳定复现 134）；src2 单测 429/429；阶段 3 验收脚本 38/38；`--plan default` 无回归。
+
+  **说明（前缀缓存 / retain）**：当前每次 `complete()` 后即 `sequence.dispose()`，叠加 ModelPool `immediate` + per-step lease（P3-D1），context 每次重建并销毁，**不存在跨调用前缀缓存**（RunReport `modelLoads` 每轮 generate +2 即为证）；本修复不失效任何缓存（真正清缓存的 `clearAllCheckpoints` 只发生在既有的 `sequence.dispose()` 路径）。前缀缓存需 `retain`（阶段 5，尚未实现，本阶段不处理）加会话/sequence 跨调用复用；届时本排空是前提而非阻碍。
+
+- 2026-09-18（补）：patch 层级路径两处修正 —— ①**修 bug**：`applyOne` 的变异闭包捕获 `patch.node`（完整路径）而非叶子 id，导致 `multi-hop/body/x`、`variants/branch/x` 这类嵌套路径的 `remove`/`replace`/`insertAfter` **恒报** `patch target node not found: <完整路径>`（`setParams`/`setPolicy` 走另一条逐段收窄的路径，不受影响，所以既有测试没暴露）。改为 `patchNodeList` 递归到底层时把**叶子 id** 交给 mutate。②**终止规则寻址**：新增 `<region>/…/terminate/<kind>` 路径（终止规则是 Region 上的数据数组而非节点，单独一种目标），**仅 remove**；`removeTerminationRule` 在 patch 层拒绝删 `hopLimit`（P3-D4 循环必须有上界）并列出已声明规则；非 remove op 走该路径报 `termination rules only support remove`。③ Surface/模板：`PolicyInputs` 加 `disableRules`，`twoHopPolicyPatches` 翻译为 `remove multi-hop/terminate/<kind>`（Region id 仍在模板内），CLI 加 `--disable-rule gainBelow,enoughHits`。
+
+  **已知限制**：Loop body 内的 remove/replace/insertAfter 需同步调整 focus 绑定，而 patch 不支持改 focus（focus 是 loop 声明数据）——编译器会以 `body node has no focus binding` / `focus binding references unknown body node` 拒绝，这是正确的（不是静默破坏）；FanOut branch 无此约束。
+
+  **遗留（已知未处理）**：Region 节点没有 `pinned` 字段，`ensureNotPinned` 拦不住 `remove multi-hop`（`explain` 却投影 `pinned: true`，“Region 结构不可 remove/replace”目前只靠契约链校验兜底；若某 Region 的 I/O 恰好与邻居兼容则会被静默删/换）。**2026-09-20 探针实证**：同型链 `passA → call-inner(subPlan) → passB` 上 `remove call-inner` / `replace call-inner` 均静默通过且编译成功；`remove multi-hop` 报的是 `query.template output query.spec@1 incompatible with next node hit.rerank`（契约链），而非 pinned 守卫。另一处同向缺口：`PlanBuilder.loop/fanOut` 的 `body`/`branch` 只收 `AnyStepDeclaration`（`nodesOfDecls`），Region 嵌 Region 无法用 builder 构造（tsc: `Type 'PlanNode' is not assignable to type 'AnyStepDeclaration'`），而编译器侧已支持（手工构造 `body.nodes=[fanOutRegionNode]` 的 Loop 编译通过）。**（两处已于 2026-09-20 清偿，见上方修订记录）**
+
+  **验证**：`region.spec.ts` +11（嵌套 replace/remove/insertAfter 回归 + 终止规则寻址 8 例）、`policy.spec.ts` +4（模板策略派生：2×limit / disableRules / hopLimit 拒绝）；src2 单测 **444/444**、阶段 3 验收 **38/38**、type-check 绿；`--explain` 实测 `--disable-rule "gainBelow,enoughHits"` → policy 只剩 `maxIterations`。
+
+- 2026-09-18（重构）：把 Region 策略派生从 Surface 移回领域模板——`cli-search2.ts` 直接 `setPolicy { node: "multi-hop", policy: { enoughHitsThreshold: effectiveLimit * 2 } }` 的做法让 Surface 知道了 Region id 与阈值语义，且把 `maxIterations`/`gainThreshold`/`concurrency` 的归属写成 `if (planId === ...)` 分支。新增 `src2/plans/template.ts`（`PlanTemplate` + `PolicyInputs`）：`PLAN_TEMPLATES` 的值由裸 Plan 变为 `{ plan, policyPatches? }`，`search-two-hop.ts` / `search-multi-query.ts` 各自导出 `twoHopPolicyPatches` / `multiQueryPolicyPatches`，把运行输入翻译为作用于自身 Region 的 patch；Surface 只做配置读取与 `validateLimit` 归一化后调用钩子。行为不变（`--explain` 实测 demo two-hop 仍派生 `enoughHitsThreshold=20`，`--branch-concurrency`/`--max-iterations`/`--gain-threshold` 覆盖照旧）。验证：type-check 绿、src2 单测 429/429、阶段 3 验收 38/38。
+
+- 2026-09-11（补）：阶段 3 验收脚本加固 summarize → rewrite 因果链——Fake Generate 的 rewrite 分支改为必须看到 summarize 产出（否则返回 `SUMMARY-MISSING`），使 C-2 的 `[1]→[2]` 断言传递性地要求数据流打通；C-2 新增「summarize 产出进入 rewrite 提示」断言，C-3 补 `multi-hop.1.generate.summarize` artifact 存在性与内容断言。验收 **38/38**（原 35；旧脚本下 summarize 被调用但输出可任意、不影响结果，是盲区）。
+
+- 2026-09-11：**定位并修复“查询向量维度 0 ≠ 索引 768”真正的根因**（2026-09-10 记录中误判为“本机 embed 环境故障”）——两跳第 2 轮得到空改写查询；同时补上四处防御缺口。
+
+  **根因链（已实证）**：
+  1. demo 配置 `summarizerProvider: llamacpp` + `summarizerLlamaCppModelPath` 指向 Qwen3.5-0.8B（thinking 模型）；`capability/backends/generate.ts` 默认 `maxTokens=512`，`query.rewrite` 的 prompt 思考段吃光预算，`session.prompt` 返回 `responseText=""`（`stopReason=maxTokens`；summarize 恰好 512 内收敛所以有输出）。
+  2. `ops/generate` 的 `query.rewrite` 无空值保护 → 产出空 `QuerySpec`。
+  3. `ops/two-hop` 的 `mergeTwoHopState` `s.rewrittenQuery ?? s.currentQuery`（空对象 truthy）→ 空查询推进到下一轮。
+  4. 第 2 轮 `query.embed` 对 `""` 嵌入得空向量；`embed-query.ts` 只检查 `if (!vec)`（`[]` truthy 放过）。
+  5. `store-read.checkDimension` 0 ≠ 768 → ContractViolation；`cli-search2` 直接 `process.exit(1)` 触发 Metal 静态析构 GGML_ASSERT。
+
+  **修复**：
+  - `capability/backends/generate.ts`：`LlamaChatSession` 改带 `chatWrapper`，经 `resolveChatWrapper(model, { type: "jinjaTemplate", customWrapperSettings: { jinjaTemplate: { additionalRenderParameters: { enable_thinking: false } } } })` 注入（等价模板内 `{%- set enable_thinking = false %}`；模型模板第 150 行 `{%- if enable_thinking is defined and enable_thinking is true %}` → 走空 think 分支）。**`type` 必须显式 `jinjaTemplate`**：`auto` 模式会解析成专用 `QwenChatWrapper` 并丢弃 `additionalRenderParameters`，思考照旧（实测）。
+  - 防御缺口 4 处：① `ops/generate/index.ts` `query.rewrite` 空输出（空/纯空白）回退原查询；② `ops/two-hop/index.ts` `mergeTwoHopState` 对 `raw.trim()===""` 的改写不推进；③ `capability/backends/embed-query.ts` `embed` 拒绝空向量（`!vec || vec.length===0`），与 index 侧 warmup 校验对齐；④ `surfaces/cli-search2.ts` 失败/异常路径改用 `exitWith(800ms)`（对齐 `cli-index2`），避免 native abort。
+
+  **测试**：`ops/__tests__/generate-ops.spec.ts` +2（rewrite 空串回退、mergeState 空改写不推进）；新增 `capability/__tests__/embed-query.spec.ts` 3 用例（warmup 维度 / 正常向量 / 空文本被拒）。
+
+  **验证**：src2 单测 **143/143**；`npx tsx src/cli.ts search2 "semantic search" -p demo --plan two-hop --max-iterations 2` → EXIT=0 出结果（修复前为该维度 ContractViolation）；`generate.ts`/四个改动文件类型检查均无错。
+
+- 2026-09-10：修复 `enoughHits` 默认阈值导致 two-hop 退化为单跳。累积口径下阈值必须严格大于检索 limit，否则第 1 轮（accumulatedHits === 本轮命中 ≈ limit）即触发。模板默认 `10 → 2×DEFAULT_LIMIT=40`（`src2/plans/search-two-hop.ts`）；Surface 按实际 limit 派生 `2×validateLimit(args.limit ?? config.vectorSearchMaxResults)`（`src2/surfaces/cli-search2.ts`，与 StoreRead 的钳制/缺省对齐），第 1 轮命中上界 ~1.46×limit（hybrid RRF 的 BM25 追加波）因此永不触发。验证：type-check 绿、src2 单测 138/138、阶段 3 验收 35/35、`--explain` 实测 demo2 派生 `enoughHitsThreshold=20`；真实 e2e 当时未复跑（该失败 2026-09-11 查明实为 two-hop 第 2 轮空改写查询，非 embed 环境问题，见上一条）；运行观测已由 2026-09-11 复跑刷新。
+- 2026-09-05（四）：实施完成。记录 8 项实施裁定（P3-D3 inert 语义、init 字段、enoughHits 形状兼容、expand 内置、SubPlan 深度链传、two-hop ops 布局、Semaphore Proxy 实现、编译期 clamp 泛型化）与已知缺口（calls/tokens 记账、Musique 评测）；运行观测填充（Fake 层 35/35 + demo2 e2e）。
+- 2026-09-05（三）：启动前评审补强（对齐 phase2 惯例）：① P3-D3 补 Region body/branch 内禁止 publishes（Loop 多轮/FanOut 多分支与"同键重复发布编译期错误"的冲突是设计 §5.5 未覆盖的语义空白）及 facts 不可变 ⇒ 尾部步骤读原始查询的推论；② P3-D4 补 LoopBudget → BudgetLedger 收敛（不做独立账本）；③ Wave 3 补 Loop project 投影与 SubPlan patches 透传（设计 §4.5/§4.7 字段遗漏）；④ Wave 5 注明 body 比设计 §12.2 多 query.embed 的理由；⑤ P3-D2 开放点收窄为预判方案 + 试金石确认；⑥ query.expand 标注规则式先行。（实施时 ① 裁定为 inert 语义，见实施记录裁定 1）
 - 2026-09-05（二）：P3-D7 扩充为三层并发控制设计——变量表（runMax / Region 声明 / params 声明 / 实例 permit，含来源链与生效点）、Run 级上限做每层 clamp 而非全局信号量的死锁论证（不嵌套计费）、两个 clamp 点（编译期收敛步骤 params、运行期收敛 FanOut 分支数）、实例 Semaphore 与 lease/前两层的职责区分；Wave 3 对应任务项细化。
 - 2026-09-05：Wave 7 验收细化——补测试分层口径（正确性断言全部在 Fake 层，e2e 只验证跑通与报告完整）、场景 C 断言组 C-1~C-7、终止三分支/取消、multi-query 并发与 bestEffort 断言；Musique 召回评测明确留阶段 4。
 - 2026-09-04：创建本文档。对照设计文档（§4.4-4.8 Region、§5.5 RunFacts、§9.3/9.4 并发预算、§12.2/12.3 领域计划）、主 tracker 阶段 3 清单、phase0-2 遗留输入（D17 stopgap、P2-D1 类比问题、BudgetLedger 缺维度、Descriptor 裁剪影响）形成 8 项关键决策与 7 个 Wave 计划。
@@ -292,4 +433,10 @@ _待实施。_
 
 ## 总结
 
-_待实施完成后填写。_
+阶段 3（Region）实施完成：Loop / FanOut / SubPlan 三种 Region 从数据结构、编译校验（focus lens、递归检测、深度限制、facts 可达性）到执行器（per-step lease、终止评估四元组、有界并发父监督、imports 投影）全链落地；RunFacts 从占位实现为作用域链并清偿 D17 stopgap（vector.batch@2 / hit.set@2）；Generate 后端以最终形态迁移（native uninterruptible / remote tryPromise）；三层并发控制（编译期 clamp / 运行期 clamp / 实例 Semaphore）与 peakConcurrency 观测接线；setPolicy patch + CLI `--plan`/policy flags 实现配置触发（非脚本触发）。
+
+**验收**：场景 C 断言组 C-1~C-7 全过（Fake 层 38/38），多变体检索（RRF 合并 + clamp + bestEffort）与 SubPlan 机制（引用执行/递归检测/深度限制/预算共享）交付；e2e 在 demo2 真实模型环境跑通（two-hop 终止决策与每轮 artifact 完整、multi-query 并发分支与 RRF 排序）；phase1/phase2 验收与 src2 单测全绿无回归。
+
+**关键裁定**：body 内 publishes 为 inert 而非错误（复用优先，CR-S12）；LoopRegion 增加 init 步骤引用（State 初始化）；SubPlan 引用层计入嵌套深度。
+
+**遗留**：calls/tokens 记账接线（阶段 4/5）、Musique 召回评测（阶段 4）、hit.spanScore provider（阶段 4）、retain 策略（阶段 5）。

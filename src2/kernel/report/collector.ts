@@ -22,6 +22,23 @@ import type {
   RunReportError,
 } from "./run-report";
 
+/** 终止决策四元组（P3-D4/CR-S09：规则/观测值/迭代次数/剩余预算） */
+export interface TerminationDecision {
+  readonly regionId: string;
+  readonly rule: string;
+  readonly observed?: string;
+  readonly iterations: number;
+  readonly remainingBudget?: string;
+  readonly kind: "normal" | "budget";
+}
+
+/** 并发 clamp 事实（P3-D7：声明值 vs 生效值） */
+export interface ConcurrencyClamp {
+  readonly target: string;
+  readonly declared: number;
+  readonly effective: number;
+}
+
 export class ReportCollector implements StepRecorder {
   private stepStartTimes = new Map<string, number>();
   private stepTimings: RunReportStep[] = [];
@@ -30,6 +47,9 @@ export class ReportCollector implements StepRecorder {
   private resources: RunReportResources = { modelLoads: 0, cacheHits: 0, evictions: 0, peakConcurrency: 0 };
   private artifacts: RunReportArtifact[] = [];
   private distributions: RunReportDistributions | undefined;
+  /** 阶段 3：终止决策（P3-D4）与并发 clamp（P3-D7） */
+  private terminations: TerminationDecision[] = [];
+  private clamps: ConcurrencyClamp[] = [];
   /** 流式节点的聚合计数与采样（阶段 2，设计 §4.3.1：只做聚合计数 + 采样） */
   private streamCounts = new Map<string, { count: number; samples: string[]; mode: "pipe" | "step" }>();
   private static readonly SAMPLE_LIMIT = 5;
@@ -99,6 +119,34 @@ export class ReportCollector implements StepRecorder {
     this.resources = { ...this.resources, ...r };
   }
 
+  /** 观测峰值并发取 max（多来源接线：FanOut 分支计数 / ModelPool Semaphore 峰值，P3-D7） */
+  observePeakConcurrency(n: number): void {
+    if (n > this.resources.peakConcurrency) {
+      this.resources = { ...this.resources, peakConcurrency: n };
+    }
+  }
+
+  /** 终止决策入 control（P3-D4：四元组） */
+  recordTermination(d: TerminationDecision): void {
+    this.terminations.push(d);
+  }
+
+  /** 并发 clamp 事实（P3-D7：声明 vs 生效） */
+  recordConcurrencyClamp(c: ConcurrencyClamp): void {
+    this.clamps.push(c);
+  }
+
+  /** 是否已记录退化（BudgetExhausted 正常终止时置 true，status 不伪装 success） */
+  markDegraded(): void {
+    this.degraded = true;
+  }
+  private degraded = false;
+
+  /** 退化标记查询（Surface 状态映射用：success → degraded） */
+  get isDegraded(): boolean {
+    return this.degraded;
+  }
+
   recordArtifact(a: RunReportArtifact): void {
     this.artifacts.push(a);
   }
@@ -130,10 +178,12 @@ export class ReportCollector implements StepRecorder {
       }),
       resources: { ...this.resources },
       control: {
-        degraded: this.counts.failed > 0 || (args.control?.degraded ?? false),
+        degraded: this.counts.failed > 0 || this.degraded || (args.control?.degraded ?? false),
         cancelled: args.status === "cancelled",
         terminated: args.control?.terminated,
         budgetConsumed: args.control?.budgetConsumed,
+        terminations: this.terminations.length > 0 ? this.terminations : undefined,
+        concurrencyClamps: this.clamps.length > 0 ? this.clamps : undefined,
       },
       artifacts: [...this.artifacts],
       error: args.error,

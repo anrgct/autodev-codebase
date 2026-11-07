@@ -8,10 +8,12 @@
  *   result.assemble (HitSet → 搜索输出)
  *
  * 同型主干允许安全 remove / replace / insertAfter（最小 patch，设计 §6.2）。
+ *
+ * @2（P3-D5 / D17 清偿）：移除 query 字段——rerank 读 raw、assemble 读 limit
+ * 改由 RunFacts（reads query.spec@1）获取；契约是内存形状非磁盘格式。
  */
 import { Schema } from "effect";
 import { Span } from "./source";
-import { QuerySpec } from "./query";
 
 /** 分数来源（RunReport distributions 按 scoreKind 分桶） */
 export const ScoreKind = Schema.Literal("dense", "hybrid-rrf", "rerank", "span-score");
@@ -45,11 +47,6 @@ export type HitSetStats = Schema.Schema.Type<typeof HitSetStats>;
 export const HitSet = Schema.Struct({
   /** 有序 Hit 集合（按 score 降序） */
   hits: Schema.Array(Hit),
-  /**
-   * 关联的查询（D17 stopgap：设计的 HitSet 不含 query；rerank 读 raw、assemble 读 limit。
-   * RunFacts 阶段 3 落地后移除并 bump hit.set@2，设计 §5.5）
-   */
-  query: QuerySpec,
   /** 集合级统计（消费者：RunReport counts，Surface 成功路径投影） */
   stats: HitSetStats,
 });

@@ -1,7 +1,8 @@
 /**
- * retrieve 域步骤：retrieve.hybrid（设计 §12.1 / §5.4）
+ * retrieve 域步骤：retrieve.hybrid（设计 §12.1 / §5.4；P3-D5 facts 接管）
  *
- * VectorBatch → HitSet：向量检索（dense 或 hybrid RRF），需 StoreRead 角色。
+ * vector.batch@2 → hit.set@2：向量检索（dense 或 hybrid RRF），需 StoreRead 角色。
+ * limit/minScore/pathFilters 来源改为 reads query.spec@1（不再从 VectorBatch 内嵌 query 取）。
  * 把 StoreSearchHit 映射为 Hit（spanFromPayload 定位）。
  */
 import { Effect, Schema } from "effect";
@@ -14,6 +15,7 @@ import { type Hit } from "../../contracts/hit";
 import { spanFromPayload } from "../../contracts/source";
 import { Roles } from "../../capability/roles";
 import { StoreReadService } from "../../capability/services";
+import { FACT_KEY_QUERY_SPEC } from "../query";
 
 export const RetrieveParams = Schema.Struct({
   workspaceId: Schema.String,
@@ -32,15 +34,13 @@ export const retrieveHybridStep: StepDeclaration<VectorBatch, HitSet, RetrievePa
   onFailure: "fail",
   emits: [],
   defaultPinned: false,
-  run: (input, params) =>
+  reads: [FACT_KEY_QUERY_SPEC],
+  run: (input, params, facts) =>
     Effect.gen(function* (_) {
       const store = yield* _(StoreReadService);
       const vector = input.vectors[0] ?? [];
-      // D17 stopgap：query.embed 把 QuerySpec 原样携带进 VectorBatch（RunFacts 阶段 3 接管）
-      const query: QuerySpec = input.query ?? {
-        raw: input.sourceQuery,
-        text: input.sourceQuery,
-      };
+      // P3-D5：QuerySpec 经 facts 读取（编译期保证可达）
+      const query = facts.get(FACT_KEY_QUERY_SPEC) as QuerySpec;
       const storeHits = yield* _(
         store.search(vector, {
           pathFilters: query.pathFilters,
@@ -63,7 +63,6 @@ export const retrieveHybridStep: StepDeclaration<VectorBatch, HitSet, RetrievePa
 
       return {
         hits,
-        query,
         stats: { candidates: storeHits.length, deduped: 0 },
       };
     }),

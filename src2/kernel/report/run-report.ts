@@ -84,6 +84,33 @@ export const RunReportControl = Schema.Struct({
   cancelled: Schema.Boolean,
   terminated: Schema.optional(Schema.String),
   budgetConsumed: Schema.optional(Schema.String),
+  /**
+   * 终止决策记录（阶段 3，P3-D4/CR-S09）：每次 Loop 终止的四元组
+   * （命中规则/观测值/迭代次数/剩余预算）+ BudgetExhausted 退化终止。
+   */
+  terminations: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        regionId: Schema.String,
+        rule: Schema.String,
+        observed: Schema.optional(Schema.String),
+        iterations: Schema.Number,
+        remainingBudget: Schema.optional(Schema.String),
+        /** normal = 规则命中；budget = BudgetExhausted 正常终止（可追溯退化） */
+        kind: Schema.Literal("normal", "budget"),
+      }),
+    ),
+  ),
+  /** 并发 clamp 事实（P3-D7：声明值 vs 生效值，副作用前可诊断） */
+  concurrencyClamps: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        target: Schema.String,
+        declared: Schema.Number,
+        effective: Schema.Number,
+      }),
+    ),
+  ),
 });
 export type RunReportControl = Schema.Schema.Type<typeof RunReportControl>;
 
@@ -92,6 +119,8 @@ export const RunReportArtifact = Schema.Struct({
   schemaId: Schema.optional(Schema.String),
   size: Schema.optional(Schema.Number),
   location: Schema.optional(Schema.String),
+  /** 内容（仅 --trace-content 显式允许时写入，§10.3；缺省仅元数据） */
+  content: Schema.optional(Schema.String),
 });
 export type RunReportArtifact = Schema.Schema.Type<typeof RunReportArtifact>;
 

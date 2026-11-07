@@ -100,6 +100,32 @@ export class EmbedIndexService extends Context.Tag("EmbedIndexService")<
 >() {}
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Generate：LLM 文本生成（阶段 3；两跳 summarize/rewrite、阶段 4 摘要复用）
+// ─────────────────────────────────────────────────────────────────────────────
+export interface GenerateMessage {
+  readonly role: "system" | "user" | "assistant";
+  readonly content: string;
+}
+
+export interface GenerateOptions {
+  readonly maxTokens?: number;
+  readonly temperature?: number;
+}
+
+export class GenerateService extends Context.Tag("GenerateService")<
+  GenerateService,
+  {
+    /** 单轮对话补全（messages → 文本）；native 出口 uninterruptible（约束 #3） */
+    readonly complete: (
+      messages: ReadonlyArray<GenerateMessage>,
+      opts?: GenerateOptions,
+    ) => Effect.Effect<string, DomainError>;
+    /** 归因指纹（RunReport 数据血缘） */
+    readonly fingerprint: string;
+  }
+>() {}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // StoreWrite：向量库写路径（阶段 2；写冻结格式，P2-D2）
 // ─────────────────────────────────────────────────────────────────────────────
 /** 写入点（迁移自旧 PointStruct 的写路径字段子集，upsert 实际消费的字段） */

@@ -101,13 +101,13 @@ export const QUERY_SPEC: ContractDef<QuerySpec> = {
 
 export const VECTOR_BATCH: ContractDef<VectorBatch> = {
   contractId: "vector.batch",
-  version: 1,
+  version: 2, // @2：移除内嵌 query（P3-D5，D17 清偿，RunFacts 接管）
   schema: VectorBatch,
 };
 
 export const HIT_SET: ContractDef<HitSet> = {
   contractId: "hit.set",
-  version: 1,
+  version: 2, // @2：移除内嵌 query（P3-D5，D17 清偿，RunFacts 接管）
   schema: HitSet,
 };
 
@@ -180,6 +180,19 @@ export function streamOf<T>(inner: ContractDef<T>): ContractDef<StreamOf<T>> {
     version: inner.version,
     // 运行时不逐元素 decode（性能）；schema 仅为满足 ContractDef 形状，承载元素 schema 引用
     schema: inner.schema as unknown as S.Schema<StreamOf<T>>,
+  };
+}
+
+/**
+ * 从元素契约构造数组契约（阶段 3，FanOut expand 输出用）：
+ * contractId 加 `.array` 后缀，版本随元素。D12 精确相等——expand 输出必须
+ * 声明为 arrayOf(item)，branch 首节点输入声明为 item 本体。
+ */
+export function arrayOf<T>(inner: ContractDef<T>): ContractDef<ReadonlyArray<T>> {
+  return {
+    contractId: `${inner.contractId}.array`,
+    version: inner.version,
+    schema: S.Array(inner.schema),
   };
 }
 
